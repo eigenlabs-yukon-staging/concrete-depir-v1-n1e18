@@ -1,4 +1,4 @@
-"""Cost script of the starter submission: finite differences with 4 KiB records (rules.md revision 6.4).
+"""Cost script: finite differences with 4 KiB records and a merged-pair reconstruction (rules.md revision 6.4).
 
 Standard library only, exact integers, deterministic. It evaluates exactly the expressions of the cost theorem in
 proof.md (§5) and lists the native points of the submission. G_Q is a procedure-defined count (rules §3, §8): the
@@ -12,7 +12,7 @@ Parameters: m (number of variables), D (odd degree, 3 <= D <= m/2), k = w = 3276
       S = w 2^m,  R = B = V(m, r),  U = w V(m, r),  GA = m,  GP = w Z(m, D),  Cq = m,  Ca = w V(m, r)
     client:
       GQ = Q(m, D)                                       (index unranking plus m XORs, §4.3; counted by build_query)
-      GR = sum_{s=2..r} C(m, s) + w (4 V(m, r) - 3) + 3 (w - 1)
+      GR = sum_{s=2..r} C(m, s) + w (3 V(m, r) - 2) + 3 (w - 1)       (merged-pair reconstruction, proof.md §4.4)
     errors: perfect correctness, perfect privacy.
 """
 from itertools import combinations
@@ -806,6 +806,145 @@ def small_case_test(cases=SMALL_CASES, regime_cases=None, verbose=False):
             checked += 2 * m
     return checked
 
+
+# ----------------------------------------------------------------------------- reconstruction circuit (§4.4)
+def ball_sets(m, r):
+    """The sets E with |E| <= r in the answers' fixed public order: by size, then lexicographically."""
+    return [E for size in range(r + 1) for E in combinations(range(m), size)]
+
+
+def G_R(m, D, w=W):
+    """Gates of the merged-pair reconstruction circuit of proof.md §4.4 (closed form)."""
+    r = (D - 1) // 2
+    v = V(m, r)
+    return sum(comb(m, s) for s in range(2, r + 1)) + w * (3 * v - 2) + 3 * (w - 1)
+
+
+def build_reconstruct(m, D, w=W):
+    """Reconstruction circuit of proof.md §4.4 for record width w (a power of two).
+    Inputs: v (m wires, the client's membership vector), c (log2 w wires, the copy number, LSB first), the answers
+    a1, a2 (V(m, r) blocks of w wires each, in ball_sets order). Steps:
+      predicates  pi_{} = 1, pi_{p} = v_p, pi_E = pi_{E minus max E} AND v_{max E}       (sum_{s=2..r} C(m, s))
+      merge       d_E = a1_E XOR a2_E, bitwise                                          (w V)
+      mask, sum   acc = d_{} XOR (XOR_{E != {}} (pi_E AND d_E)), bitwise                (2 w (V - 1))
+      select      bit c of acc by the multiplexer tree of reference_circuits.build_mux_tree   (3 (w - 1))"""
+    r = (D - 1) // 2
+    sets = ball_sets(m, r)
+    c = Circuit()
+    v = [c.input() for _ in range(m)]
+    cb = [c.input() for _ in range(w.bit_length() - 1)]
+    a1 = [[c.input() for _ in range(w)] for _ in sets]
+    a2 = [[c.input() for _ in range(w)] for _ in sets]
+    pi = {(): ONE}
+    for E in sets[1:]:
+        pi[E] = v[E[0]] if len(E) == 1 else c.AND(pi[E[:-1]], v[E[-1]])
+    acc = None
+    for k, E in enumerate(sets):
+        d = [c.XOR(x, y) for x, y in zip(a1[k], a2[k])]
+        term = d if E == () else [c.AND(pi[E], b) for b in d]
+        acc = term if acc is None else [c.XOR(x, y) for x, y in zip(acc, term)]
+    items, level = [[b] for b in acc], 0
+    while len(items) > 1:
+        nxt = [[c.MUX(cb[level], items[k][0], items[k + 1][0])] for k in range(0, len(items) - 1, 2)]
+        if len(items) % 2:
+            nxt.append(items[-1])
+        items, level = nxt, level + 1
+    return c, v, cb, a1, a2, items[0][0]
+
+
+RECON_CASES = [(6, 3, 2), (6, 3, 4), (7, 3, 4), (8, 3, 2), (10, 5, 2), (11, 5, 4)]
+
+
+def reconstruct_test(cases=RECON_CASES, trials=48):
+    """End-to-end check of the whole scheme (proof.md §1) with the reconstruction circuit as built, for small
+    (m, D) and record width w' in {2, 4}: (1) the built circuit has exactly G_R(m, D, w') gates; (2) for random
+    databases (plus the zero and unit coefficient tables), every rank s < C(m, D), every copy c < w' and a
+    random coin string z per (s, c), the servers' stored blocks (f_c evaluated directly from the coefficients),
+    the answers (blocks at q_j XOR 1_E) and the circuit's output give the database bit a^c_S; (3) every gate is
+    needed: replacing any single gate by {0, 1, a, ~a, b, ~b} changes the output on one of the executions run."""
+    import random as _random
+    rng = _random.Random(1234567)
+    checked = 0
+    for m, D, w in cases:
+        r = (D - 1) // 2
+        sets = ball_sets(m, r)
+        circ, v_w, c_w, a1_w, a2_w, out = build_reconstruct(m, D, w)
+        assert circ.size([out]) == G_R(m, D, w), ("G_R", m, D, w)
+        subsets = colex_subsets(m, D)
+        execs = []
+        dbs = [[[0] * len(subsets) for _ in range(w)]]
+        for t in range(min(4, len(subsets))):
+            db = [[0] * len(subsets) for _ in range(w)]
+            db[t % w][t] = 1
+            dbs.append(db)
+        for _ in range(trials // 8):
+            dbs.append([[rng.getrandbits(1) for _ in subsets] for _ in range(w)])
+        for db in dbs:
+            # f_c(y) for all y, directly from the definition (no zeta transform)
+            f = [[0] * (1 << m) for _ in range(w)]
+            for cc in range(w):
+                for t, S in enumerate(subsets):
+                    if db[cc][t]:
+                        mask = sum(1 << p for p in S)
+                        for y in range(1 << m):
+                            if y & mask == mask:
+                                f[cc][y] ^= 1
+            for sv, S in enumerate(subsets):
+                vv = sum(1 << p for p in S)
+                for cc in range(w):
+                    z = rng.getrandbits(m)
+                    vals = [((vv >> p) & 1) for p in range(m)] + [((cc >> b) & 1) for b in range(len(c_w))]
+                    for q in (z, z ^ vv):
+                        for E in sets:
+                            y = q ^ sum(1 << p for p in E)
+                            vals += [f[b][y] for b in range(w)]
+                    execs.append((vals, db[cc][sv]))
+        # bit-sliced evaluation over all executions
+        n_in = len(circ.inputs)
+        cols = [0] * n_in
+        want = 0
+        for e, (vals, bit) in enumerate(execs):
+            for k, x in enumerate(vals):
+                if x:
+                    cols[k] |= 1 << e
+            if bit:
+                want |= 1 << e
+        mask = (1 << len(execs)) - 1
+
+        def run(override=None):
+            val = {ZERO: 0, ONE: mask}
+            for wire, col in zip(circ.inputs, cols):
+                val[wire] = col
+            for i, node in enumerate(circ.nodes):
+                if node[0] == "g":
+                    if override and i in override:
+                        kind, x = override[i]
+                        val[i] = (mask if x else 0) if kind == "c" else (val[x[0]] ^ (mask if x[1] else 0))
+                    else:
+                        val[i] = _slice(node[1], val[node[2]], val[node[3]], mask)
+                elif node[0] == "not":
+                    raise AssertionError("the reconstruction circuit has no NOT gates")
+            return val[out]
+        assert run() == want, ("reconstruct", m, D, w)
+        checked += len(execs)
+        live, st = set(), [out]
+        while st:
+            u = st.pop()
+            if u < 0 or u in live:
+                continue
+            live.add(u)
+            if circ.nodes[u][0] == "g":
+                st += [circ.nodes[u][2], circ.nodes[u][3]]
+        for g in live:
+            nd = circ.nodes[g]
+            if nd[0] != "g":
+                continue
+            for rep in (("c", 0), ("c", 1), ("w", (nd[2], 0)), ("w", (nd[2], 1)), ("w", (nd[3], 0)),
+                        ("w", (nd[3], 1))):
+                assert run({g: rep}) != want, ("removable gate", m, D, w, g, rep)
+    return checked
+
+
 # ----------------------------------------------------------------------------- the cost theorem (§5)
 def point(m, D, w=W):
     if D % 2 == 0 or D < 3 or 2 * D > m:
@@ -813,8 +952,8 @@ def point(m, D, w=W):
     r = (D - 1) // 2
     v = V(m, r)
     server = dict(S=w * 2 ** m, R=v, B=v, U=w * v, GA=m, GP=w * Z(m, D), Cq=m, Ca=w * v)
-    GR = sum(comb(m, s) for s in range(2, r + 1)) + w * (4 * v - 3) + 3 * (w - 1)
-    return dict(family="finite-differences", variant="fd-table-4KiB", params=dict(m=m, D=D, k=w),
+    GR = G_R(m, D, w)
+    return dict(family="finite-differences", variant="fd-table-4KiB-merged-recon", params=dict(m=m, D=D, k=w),
                 source_stated=True, n0=w * comb(m, D), servers=[dict(server), dict(server)],
                 GQ=Q(m, D), GR=GR, kc="perfect", kp="perfect")
 
@@ -827,8 +966,42 @@ PARAMS = [(16, 5), (20, 7), (23, 5), (23, 9), (27, 11), (29, 5), (29, 7), (32, 1
           (53, 23), (56, 17), (56, 25), (60, 19), (61, 27), (64, 21), (65, 29), (66, 21), (70, 23), (74, 25)]
 
 
+# Storage-budget instances nominated for direct sums at n = 10^18 (proof.md §6.1): (11, 5) + (7, 3) for W within
+# S <= 4n, (46, 19) + (48, 21) for W within S <= 16n, and (46, 15) + (50, 19) for W within S <= 64n.
+BUDGET_PARAMS = [(7, 3), (11, 5), (46, 19), (48, 21), (46, 15), (50, 19)]
+BUDGET_REGIME_CASES = [(46, 19), (48, 21), (46, 15), (50, 19)]
+
+
+def budget_test():
+    """Checks for the BUDGET_PARAMS instances: (a) every rule-level construction tag that build_unrank fires on them
+    is fired by the exhaustive SMALL_CASES (asserted by branch_coverage_report); (7, 3) and (11, 5) are themselves
+    exhaustive SMALL_CASES; (b) the deterministic functional check of small_case_test (as for REGIME_CASES) on the
+    four large instances. Returns the number of output-wire checks of (b)."""
+    branch_coverage_report(SMALL_CASES, BUDGET_PARAMS)
+    assert (7, 3) in SMALL_CASES and (11, 5) in SMALL_CASES
+    return small_case_test(cases=(), regime_cases=BUDGET_REGIME_CASES)
+
+
 def native_points(grid_sizes=None, cap=None, w=W):
-    return [point(m, D, w) for m, D in PARAMS]
+    return [point(m, D, w) for m, D in PARAMS + BUDGET_PARAMS]
+
+
+# Nominated direct sums (rules section 5.3), as (grid exponent, X, a, Y, b): a copies of X before b copies of Y.
+NOMINATIONS = [
+    (18, (11, 5), 29194111726, (7, 3), 486568528789),     # W within S <= 4n  (S = 3.99999999999 n)
+    (18, (46, 19), 2, (48, 21), 1),                        # W within S <= 16n (S = 13.84 n)
+    (18, (46, 15), 1, (50, 19), 1),                        # W within S <= 64n (S = 39.20 n)
+]
+
+
+def nominations():
+    """The nominated direct sums as {n, X, a, Y, b} (X, Y: native point ids of the size output)."""
+    out = []
+    for e, (mx, dx), a, (my, dy), b in NOMINATIONS:
+        px, py = point(mx, dx), point(my, dy)
+        assert a >= 1 and b >= 1 and a * px["n0"] + b * py["n0"] >= 10 ** e
+        out.append({"n": str(10 ** e), "X": f"m{mx}D{dx}", "a": str(a), "Y": f"m{my}D{dy}", "b": str(b)})
+    return out
 # --- Yukon llm-verifier Docker initial_runs entrypoint (stdin JSON -> stdout JSON) ---
 def _yukon_entrypoint():
     import json as _json, sys as _sys
@@ -845,7 +1018,10 @@ def _yukon_entrypoint():
     mode = req.get("mode")
     if mode == "small_case_test":
         checked = small_case_test()
-        out = {"mode": "small_case_test", "passed": True, "checked": checked}
+        rchecked = reconstruct_test()
+        bchecked = budget_test()
+        out = {"mode": "small_case_test", "passed": True, "checked": checked, "reconstruct_checked": rchecked,
+               "budget_checked": bchecked}
         bcr = globals().get("branch_coverage_report")
         if callable(bcr):
             rows = bcr()
@@ -867,7 +1043,8 @@ def _yukon_entrypoint():
                 "kc": "p" if p["kc"] == "perfect" else str(p["kc"]),
                 "kp": "p" if p["kp"] == "perfect" else str(p["kp"]),
             })
-        print(_json.dumps({"mode": "size", "k": k, "count": len(out), "pts": out}))
+        noms = [d for d in nominations() if d["n"] == str(10 ** k)]
+        print(_json.dumps({"mode": "size", "k": k, "count": len(out), "pts": out, "nominations": noms}))
     else:
         raise ValueError(f"unknown mode: {mode}")
 
