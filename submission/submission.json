@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "title": "Starter: Finite-difference two-server PIR (4 KiB records) at n = 10^18",
+  "title": "Two-server cube PIR (CGKS d=3) with cancelling default reads: C = 6,291,454, L = 18,881,077 at n = 10^18",
   "claims": [
     {
-      "statement": "For every odd D with 3 <= D <= m/2, the two-server finite-difference scheme of proof.md (one 4 KiB record per evaluation point, w = 32768 copies) is perfectly correct and perfectly private, and its per-server quantities and client gate counts match proof.md section 0 and costs.py.",
+      "statement": "For all integers kappa >= 1, gamma >= 0, beta >= 1, lam >= 1 (w = 2^kappa, l1 = 2^(kappa+gamma), l2 = 2^beta, l3 = 2^lam, n0 = l1 l2 l3, N = n0/w; listed points use kappa = 15), the two-server cube PIR (CGKS covering-code scheme, dimension 3) with cancelling default reads of proof.md is perfectly correct and perfectly private, and its per-server quantities and client gate counts are the closed-form expressions of proof.md section 0, evaluated by costs.py: exact for S_j, R_j, G_A,j, G_P,j, C_q,j, C_a,j, G_Q, G_R, and proven upper bounds B_j <= N, U_j <= n0 for the execution-dependent B_j, U_j.",
       "evidence": [
         "proof.md",
         "costs.py"
@@ -14,59 +14,59 @@
         "size": "1e18",
         "kind": "theorem",
         "data": {
-          "family": "finite-differences",
-          "variant": "fd-table-4KiB",
-          "params": "integer m, odd integer D, 3 <= D <= m/2, k = 32768",
-          "costs_sha256": "200dd6a9032225ddcfc536803858e793dc9aa6f5ea5b6c5fcd628e9ea6b87b70",
+          "family": "cgks-cube",
+          "variant": "cube-d3-default-reads",
+          "params": "integers kappa >= 1, gamma >= 0, beta >= 1, lam >= 1; w = 2^kappa (= 32768 at listed points), l1 = 2^(kappa+gamma), l2 = 2^beta, l3 = 2^lam",
+          "costs_sha256": "d800bfac1be1d02174291e35319f3e550dff2a2d7219187ff7defaf6240eac93",
           "headline_point": {
-            "id": "m53D17",
-            "n0": "1058694196741242880",
+            "id": "cube15g5b20l20",
+            "n0": "1152921504606846976",
             "s1": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1152921504606846976",
+              "70368744177632",
+              "35184372088832",
+              "1152921504606846976",
+              "2305847407258107902",
+              "0",
+              "3145726",
+              "3145728"
             ],
             "s2": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1152921504606846976",
+              "70368677068800",
+              "35184372088832",
+              "1152921504606846976",
+              "2305845208234852350",
+              "0",
+              "3145726",
+              "3145728"
             ],
-            "gq": "30430",
-            "gr": "139803856154517",
+            "gq": "6298172",
+            "gr": "12582905",
             "kc": "p",
             "kp": "p"
           },
           "conversion": {
             "kind": "pad",
-            "x": "m53D17",
+            "x": "cube15g5b20l20",
             "y": "",
             "a": "1",
             "b": "1"
           },
           "exact_scores": {
-            "W": "34950697386037",
-            "S": "295147905179352825856",
-            "C": "34950697386037",
-            "L": "139803856184947",
-            "P": "5280900584705278279680"
+            "W": "4611690416470753278",
+            "S": "1152921504606846976",
+            "C": "6291454",
+            "L": "18881077",
+            "P": "1152921504606846976"
           }
         }
       }
     },
     {
-      "statement": "Server work W = 34950697386037 at n = 10^18 (pad of m53D17).",
+      "statement": "Server work W = 4611690416470753278 at n = 10^18 (pad of cube15g5b20l20).",
       "score": {
-        "numerator": "34950697386037",
+        "numerator": "4611690416470753278",
         "denominator": "1"
       },
       "evidence": [
@@ -75,9 +75,9 @@
       ]
     },
     {
-      "statement": "Per-server storage S = 295147905179352825856 bits at n = 10^18 (pad of m53D17).",
+      "statement": "Per-server storage S = 1152921504606846976 bits at n = 10^18 (pad of cube15g5b20l20).",
       "score": {
-        "numerator": "295147905179352825856",
+        "numerator": "1152921504606846976",
         "denominator": "1"
       },
       "evidence": [
@@ -86,9 +86,9 @@
       ]
     },
     {
-      "statement": "Per-server communication C = 34950697386037 bits at n = 10^18 (pad of m53D17).",
+      "statement": "Per-server communication C = 6291454 bits at n = 10^18 (pad of cube15g5b20l20).",
       "score": {
-        "numerator": "34950697386037",
+        "numerator": "6291454",
         "denominator": "1"
       },
       "evidence": [
@@ -97,9 +97,9 @@
       ]
     },
     {
-      "statement": "Client work L = 139803856184947 gates at n = 10^18 (pad of m53D17).",
+      "statement": "Client work L = 18881077 gates at n = 10^18 (pad of cube15g5b20l20).",
       "score": {
-        "numerator": "139803856184947",
+        "numerator": "18881077",
         "denominator": "1"
       },
       "evidence": [
@@ -108,9 +108,9 @@
       ]
     },
     {
-      "statement": "Preprocessing P = 5280900584705278279680 units at n = 10^18 (pad of m53D17).",
+      "statement": "Preprocessing P = 1152921504606846976 units at n = 10^18 (pad of cube15g5b20l20).",
       "score": {
-        "numerator": "5280900584705278279680",
+        "numerator": "1152921504606846976",
         "denominator": "1"
       },
       "evidence": [
@@ -123,7 +123,7 @@
     {
       "id": "run_costs",
       "source": "costs.py",
-      "purpose": "Run starter small_case_test() and emit declared native points in the Docker sandbox.",
+      "purpose": "Run small_case_test() (built circuit gate counts vs closed forms, read counts, distinct-block bounds, exhaustive privacy, correctness on unit/random databases, single-gate ODC scan on 13 small instances), and emit the declared native point (size mode).",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -166,47 +166,47 @@
         "k": 18,
         "pts": [
           {
-            "id": "m53D17",
-            "n0": "1058694196741242880",
+            "id": "cube15g5b20l20",
+            "n0": "1152921504606846976",
             "s1": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1152921504606846976",
+              "70368744177632",
+              "35184372088832",
+              "1152921504606846976",
+              "2305847407258107902",
+              "0",
+              "3145726",
+              "3145728"
             ],
             "s2": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1152921504606846976",
+              "70368677068800",
+              "35184372088832",
+              "1152921504606846976",
+              "2305845208234852350",
+              "0",
+              "3145726",
+              "3145728"
             ],
-            "gq": "30430",
-            "gr": "139803856154517",
+            "gq": "6298172",
+            "gr": "12582905",
             "kc": "p",
             "kp": "p"
           }
         ],
         "conversion": {
           "kind": "pad",
-          "x": "m53D17",
+          "x": "cube15g5b20l20",
           "y": "",
           "a": "1",
           "b": "1"
         },
         "claimed_scores": {
-          "W": "34950697386037",
-          "S": "295147905179352825856",
-          "C": "34950697386037",
-          "L": "139803856184947",
-          "P": "5280900584705278279680"
+          "W": "4611690416470753278",
+          "S": "1152921504606846976",
+          "C": "6291454",
+          "L": "18881077",
+          "P": "1152921504606846976"
         }
       }
     }
