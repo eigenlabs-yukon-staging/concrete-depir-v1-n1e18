@@ -1,9 +1,12 @@
-# Starter submission: finite differences with 4 KiB records
+# Finite differences with 4 KiB records and a merged-pair reconstruction
 
 > Written against `rules.md` revision 6.4, sections 2 to 8. The
 > scheme is Henzinger–Ragavan's two-server finite-difference construction with odd degree, one 4 KiB record per
-> evaluation point. Every cost below is exact for the circuits described. `costs.py` evaluates the cost theorem
-> (§5) and lists the 31 native points (§6).
+> evaluation point, exactly as in the challenge's starter submission (same structure, preprocessing, query and answer
+> circuits), with one change: a **cheaper reconstruction circuit** (§4.4) that XORs the two servers' blocks for the
+> same set `E` before masking, so every received pair costs 3 gates per bit instead of 4. This lowers the client
+> work `L` by about 25% and leaves `W`, `S`, `C`, `P` unchanged. Every cost below is exact for the circuits
+> described. `costs.py` evaluates the cost theorem (§5) and lists the 31 native points (§6).
 
 Notation. `w = 32768` (one block). `C(a, b)` is a binomial coefficient, zero when `b < 0` or `b > a`.
 `V(m, r) = Σ_{s=0..r} C(m, s)`. `[m] = {0, …, m−1}`. For `U ⊆ [m]`, `1_U ∈ {0,1}^m` is its indicator vector and
@@ -28,7 +31,7 @@ privacy, whose circuits have, for each server `j ∈ {1, 2}`,
 and, for the client,
 
     G_Q = Q(m, D),
-    G_R = Σ_{s=2..r} C(m, s) + w·(4·V(m, r) − 3) + 3·(w − 1),
+    G_R = Σ_{s=2..r} C(m, s) + w·(3·V(m, r) − 2) + 3·(w − 1),
 
 where
 
@@ -38,7 +41,7 @@ and `Q(m, D)` is the number of gates of the query circuit of §4.3, an integer c
 Hence the scored costs are
 
     W = w·V(m, r) + m,      S = w·2^m,      C = m + w·V(m, r),
-    L = Q(m, D) + Σ_{s=2..r} C(m, s) + w·(4·V(m, r) − 3) + 3·(w − 1),
+    L = Q(m, D) + Σ_{s=2..r} C(m, s) + w·(3·V(m, r) − 2) + 3·(w − 1),
     P = w·2^m + w·Z(m, D),
 
 with error bounds ε_c = ε_p = 0 (perfect).
@@ -65,8 +68,10 @@ each `D`-subset `T ⊆ [m]`, and defines the homogeneous multilinear polynomial
 then lexicographically), it reads block `int(q_j ⊕ 1_E)` and sends it. The answer is these `V(m, r)` blocks in
 order, `w·V(m, r)` bits.
 
-**Reconstruction.** For every listed `E`, the client forms the predicate `π_E = [E ⊆ S]`. It XORs, bitwise over the
-`w` positions, all blocks (from both servers) whose `E` has `π_E = 1`, and outputs bit `c` of the result.
+**Reconstruction.** For every listed `E`, the client forms the predicate `π_E = [E ⊆ S]` and the bitwise XOR
+`d_E = a_{1,E} ⊕ a_{2,E}` of the two servers' blocks for `E`. It XORs, bitwise over the `w` positions, the `d_E`
+with `π_E = 1`, and outputs bit `c` of the result. Since each server's block for `E` enters with the same predicate
+`π_E`, this is exactly the XOR of all blocks (from both servers) whose `E` has `π_E = 1`.
 
 ## 2. Correctness
 
@@ -372,17 +377,42 @@ including all six `10^9`/`10^{16}`/`10^{24}` launch points; 205 to 239 deduplica
 per case, +143,832 output-wire checks → 2,058,814,168 total in ~8–11 s); **no** §8.5 branch coverage is claimed
 from `REGIME_CASES`.
 
-### 4.4 Reconstruction: `G_R`
+### 4.4 Reconstruction: `G_R = Σ_{s=2..r} C(m, s) + w·(3·V(m, r) − 2) + 3·(w − 1)`
 
-- **Predicates.** `π_∅ = 1`, and `π_{{p}} = v_p` is a wire. For `|E| ≥ 2`, `π_E = π_{E \ {max E}} ∧ v_{max E}`
+Inputs: the client state `v = 1_S` (`m` wires) and `c` (15 wires), and the answers `a_1`, `a_2`, each `V(m, r)` blocks
+of `w` wires in the public order of the sets `E` (by size, then lexicographically).
+
+- **Predicates.** `π_∅ = 1` (constant), and `π_{{p}} = v_p` is a wire. For `|E| ≥ 2`, `π_E = π_{E \ {max E}} ∧ v_{max E}`
   is one AND: `Σ_{s=2..r} C(m, s)` gates.
-- **Accumulation.** There are `N = 2·V(m, r)` blocks, `V(m, r)` from each server. For every block except the two
-  with `E = ∅`, AND each of its `w` bits with `π_E`: `w·(N − 2)` gates. XOR the `N` masked blocks bitwise:
-  `w·(N − 1)` gates. Together that is `w·(2N − 3) = w·(4·V(m, r) − 3)`.
-- **Selection.** Output bit `c` with a tree of `w − 1` two-way multiplexers `a ⊕ (sel ∧ (a ⊕ b))`, 3 gates each,
-  on the 15 wires of `c`: `3·(w − 1)`.
+- **Merge.** For every listed `E` (all `V = V(m, r)` of them, including `∅`): `d_E = a_{1,E} ⊕ a_{2,E}`, bitwise:
+  `w·V` gates.
+- **Mask and accumulate.** For every `E ≠ ∅`, AND each of the `w` bits of `d_E` with `π_E`: `w·(V − 1)` gates. XOR the
+  `V` words `d_∅`, `π_E ∧ d_E` (`E ≠ ∅`) bitwise: `w·(V − 1)` gates. The result is
+  `acc = ⊕_{E : π_E = 1} (a_{1,E} ⊕ a_{2,E})`.
+- **Selection.** Output bit `c` of `acc` with the multiplexer tree of `reference_circuits.build_mux_tree` (`w − 1`
+  two-way multiplexers `a ⊕ (sel ∧ (a ⊕ b))`, 3 gates each) on the 15 wires of `c`: `3·(w − 1)`.
 
-No gate here has a constant input, and all input pairs differ, so the total is exact.
+Total `Σ_{s=2..r} C(m, s) + wV + 2w(V − 1) + 3(w − 1) = Σ_{s=2..r} C(m, s) + w·(3V − 2) + 3·(w − 1)`. No gate here
+has a constant input, and all input pairs differ, so the total is exact. Compared with masking each of the `2V`
+received blocks separately (`w·(4V − 3)` gates for masking and XOR), merging the pair first saves `w·(V − 1)` gates.
+
+**Correctness of the merged circuit.** By Lemma 2 the client must output bit `c` of the XOR of the blocks `a_{j,E}`
+with `π_E = 1` over both servers `j`; grouping the two blocks with the same `E` gives `⊕_{E: π_E = 1} d_E = acc`.
+
+**No padding.** Every gate is needed on some execution: for each listed `E` (`|E| ≤ r < D`) there is a `D`-set
+`S ⊇ E`, so `π_E` is not constantly `0`; `π_E` is not constantly `1` for `E ≠ ∅` (some `S` misses an element of `E`);
+the AND `π_E ∧ d_E` therefore differs from `0`, from `d_E` and from `π_E` on some execution; each merge XOR differs from
+both of its inputs (the two servers' blocks are not equal on every execution); and the accumulation XORs and the
+multiplexers are as in any XOR tree / multiplexer tree. `costs.py` checks this mechanically
+(`reconstruct_test()`, below).
+
+**End-to-end check (`reconstruct_test()`).** For `(m, D, w')` ∈ {(6,3,2), (6,3,4), (7,3,4), (8,3,2), (10,5,2),
+(11,5,4)} (record width `w'` in place of `w`), `costs.py` builds this reconstruction circuit gate by gate
+(`build_reconstruct`), asserts that it has exactly `Σ_{s=2..r} C(m, s) + w'(3V − 2) + 3(w' − 1)` gates, and runs the
+whole scheme: servers' blocks `f_c(y)` computed directly from the coefficients, answers read at `q_j ⊕ 1_E`, the
+circuit's output compared with `a^c_S` for every rank `s`, every copy `c` and a random coin string, on the zero
+database, unit databases and random databases. It also replaces every gate in turn by `0`, `1`, either input or
+its negation and checks that the output changes on one of these executions.
 
 ## 5. The cost theorem
 
@@ -391,6 +421,7 @@ Collecting §4, each server has `S_j = w·2^m`, `R_j = B_j = V(m, r)`, `U_j = w�
 servers are identical, so each maximum in the scored costs is that server's value:
 
     W = w·V(m, r) + m,   S = w·2^m,   C = m + w·V(m, r),   L = G_Q + G_R,   P = w·2^m + w·Z(m, D),
+    G_R = Σ_{s=2..r} C(m, s) + w·(3·V(m, r) − 2) + 3·(w − 1),
 
 with perfect correctness and perfect privacy. These are exact values, not bounds, for the circuits described.
 `costs.py` evaluates exactly these expressions (`point(m, D)`).
@@ -407,15 +438,43 @@ fewest `W` within the storage cap:
 
 For example, `(18, 7)` is not listed, but `(16, 5)` at `n0 = w·4368 ≈ 1.43·10^8` copied seven times gives the
 fewest `W` within `16n` at `10^9`. `(74, 25)` at `n0 ≈ 1.15·10^24` gives the fewest `W` within the cap at `10^24`:
-`W = 883,749,491,515,588,682`. No direct sums are nominated.
+`W = 883,749,491,515,588,682`.
+
+### 6.1 Storage-budget instances and nominated direct sums at `n = 10^18`
+
+`costs.py` also declares six instances in `BUDGET_PARAMS`, emitted by the `size` mode next to the 31 above, for the
+board's direct-sum conversion (rules §5) at `n = 10^18`. The three direct sums below are nominated (rules §5.3) by `costs.py` itself: `NOMINATIONS` /
+`nominations()` lists them as `{n, X, a, Y, b}`, and the `size` mode emits them in its `nominations` field. The scheme is the same theorem; a direct sum `a·X ⊕ b·Y`
+stores `a` independent copies of instance `X` and `b` of instance `Y` side by side (with `a·n0_X + b·n0_Y ≥ n`), the
+client queries the one copy holding its bit, and the board computes all costs from the two native points.
+
+| Budget | Direct sum (checker witness) | `W` | `S / n` |
+|---|---|---:|---:|
+| `S ≤ 4n` | `29,194,111,726 · (11, 5) ⊕ 486,568,528,789 · (7, 3)` | 191,649,135,279,311,181 | 3.99999999999 |
+| `S ≤ 16n` | `2 · (46, 19) ⊕ 1 · (48, 21)` | 378,050,286,747,788 | 13.84 |
+| `S ≤ 64n` | `1 · (46, 15) ⊕ 1 · (50, 19)` | 105,673,493,250,144 | 39.20 |
+
+Exact `Q(m, D)`: `(7, 3)`: 71, `(11, 5)`: 311, `(46, 19)`: 23,057, `(48, 21)`: 26,654, `(46, 15)`: 19,619,
+`(50, 19)`: 28,543. The query circuit for these instances is built by the same `build_query`. `costs.budget_test()`
+(run in the `small_case_test` mode) asserts that every rule-level construction tag fired on `BUDGET_PARAMS` is fired
+by the exhaustive `SMALL_CASES` (`branch_coverage_report(SMALL_CASES, BUDGET_PARAMS)`, 0 missing). `(7, 3)` and
+`(11, 5)` are themselves exhaustive `SMALL_CASES`. The test also runs the deterministic functional check of
+`REGIME_CASES` on the four large instances (83,212 output-wire checks). The §4.3 coverage tables above refer to the
+31 instances of `PARAMS`.
 
 ## 7. Relation to published work
 
 - **Source.** The protocol is Henzinger and Ragavan, *Two-Server Private Information Retrieval in Sublinear Time and
   Quasilinear Space* (EUROCRYPT 2026; ePrint 2025/2008): Construction 3.1 / Fig. 3 with Theorem 3.8 for odd `D`,
   binary field, truth-table storage, with `w` copies sharing one query as in the authors' record implementation.
-- **What is new here.** The block layout (one 4 KiB record per evaluation point), the explicit circuits and their
-  exact gate counts, and the parameter choices. No new mathematical claim is made.
-- **Known improvements, deliberately not claimed.** A cheaper client (about 25% fewer reconstruction gates in the
-  project's cube lane), shared heterogeneous Hasse tables (the wy lane, 21–24% fewer `W` within `16n` from `10^12`),
-  and answering with a basis of the ball values. These are left to solvers.
+- **Relation to the challenge starter.** The block layout (one 4 KiB record per evaluation point), the preprocessing,
+  query and answer circuits, their exact counts, the small-case/invariant/branch-coverage test of the query circuit
+  and the 31 parameter choices are those of the challenge's starter submission, reproduced here in full so that this
+  submission is self-contained (no accepted Yukon submission exists to cite).
+- **What is new here.** The merged-pair reconstruction circuit of §4.4 (`w·(3V − 2)` instead of `w·(4V − 3)` gates for
+  the masked XOR), its closed form, and `reconstruct_test()`, which builds that circuit and checks its count,
+  end-to-end correctness and irredundancy on small instances. At `n = 10^18` the headline point `(53, 17)` keeps
+  `W = 34,950,697,386,037`, `S`, `C` and `P` and lowers `L` from `139,803,856,184,947` to `104,853,158,831,731`
+  (−25.0%).
+- **Known further improvements, not claimed.** Shared heterogeneous Hasse tables (21–24% fewer `W` within `16n` from
+  `10^12`) and answering with a basis of the ball values.
