@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "title": "Starter: Finite-difference two-server PIR (4 KiB records) at n = 10^18",
+  "title": "Two-server XOR PIR with chained covering-code tables ([23,11] + 2 Golay, junction columns): W = 0.588n within S <= 2n at n = 10^18",
   "claims": [
     {
-      "statement": "For every odd D with 3 <= D <= m/2, the two-server finite-difference scheme of proof.md (one 4 KiB record per evaluation point, w = 32768 copies) is perfectly correct and perfectly private, and its per-server quantities and client gate counts match proof.md section 0 and costs.py.",
+      "statement": "For all integers N, alpha and every chain of 2 or 3 covering-code components with junction columns for which chain_ok holds (proof.md section 0), with m = total rows, 2^alpha - 1 >= m, 2^alpha <= N and N mod 2^alpha != 1, the two-server XOR PIR with chained covering-code tables and cancelling default reads of proof.md (n0 = wN bits, w = 32768, groups of m rows stored as a D copy and K odd-extended chain columns, R = chain_R reads per group, the read set chosen by a class-level decision netlist and padded with D-copy reads) is perfectly correct and perfectly private, and its per-server quantities and client gate counts are the expressions of proof.md section 0 (Lam(chain), Col(chain) and the decision netlist procedure-defined), evaluated by costs.py: exact for S_j, R_j, G_A,j, G_P,j, C_q,j, C_a,j, G_Q, G_R, and proven upper bounds B_j <= min(R_j, S_j/w), U_j <= min(w R_j, S_j) for the execution-dependent B_j, U_j.",
       "evidence": [
         "proof.md",
         "costs.py"
@@ -14,59 +14,59 @@
         "size": "1e18",
         "kind": "theorem",
         "data": {
-          "family": "finite-differences",
-          "variant": "fd-table-4KiB",
-          "params": "integer m, odd integer D, 3 <= D <= m/2, k = 32768",
-          "costs_sha256": "200dd6a9032225ddcfc536803858e793dc9aa6f5ea5b6c5fcd628e9ea6b87b70",
+          "family": "xor-square",
+          "variant": "chained-covering-code-tables-default-reads",
+          "params": "integers N, alpha and a chain with chain_ok; 2^alpha - 1 >= m, 2^alpha <= N, N mod 2^alpha != 1; w = 32768; listed: chain cg2 ([23,11] radius-4 code + two binary Golay codes, two junctions; m = 34, R = 10, K = 67)",
+          "costs_sha256": "e909abdf824737db45512a27efe47913e60af11e0b322c57ff4b62e6f216eb92",
           "headline_point": {
-            "id": "m53D17",
-            "n0": "1058694196741242880",
+            "id": "chain30517578125000a30cg2",
+            "n0": "1000000000000000000",
             "s1": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1999999972060430336",
+              "8975758873928",
+              "8975758873928",
+              "294117666780872704",
+              "294119942624272862",
+              "5264705735259324416",
+              "1073741823",
+              "931332096"
             ],
             "s2": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1999999972060430336",
+              "8975758845506",
+              "8975758845506",
+              "294117665849540608",
+              "294119941692940766",
+              "5264705735259324416",
+              "1073741823",
+              "931332096"
             ],
-            "gq": "30430",
-            "gr": "139803856154517",
+            "gq": "2147550118",
+            "gr": "2794086365",
             "kc": "p",
             "kp": "p"
           },
           "conversion": {
             "kind": "pad",
-            "x": "m53D17",
+            "x": "chain30517578125000a30cg2",
             "y": "",
             "a": "1",
             "b": "1"
           },
           "exact_scores": {
-            "W": "34950697386037",
-            "S": "295147905179352825856",
-            "C": "34950697386037",
-            "L": "139803856184947",
-            "P": "5280900584705278279680"
+            "W": "588237609405145566",
+            "S": "1999999972060430336",
+            "C": "2005073919",
+            "L": "4941636483",
+            "P": "7264705707319754752"
           }
         }
       }
     },
     {
-      "statement": "Server work W = 34950697386037 at n = 10^18 (pad of m53D17).",
+      "statement": "Server work W = 588237609405145566 at n = 10^18 (pad of chain30517578125000a30cg2).",
       "score": {
-        "numerator": "34950697386037",
+        "numerator": "588237609405145566",
         "denominator": "1"
       },
       "evidence": [
@@ -75,9 +75,9 @@
       ]
     },
     {
-      "statement": "Per-server storage S = 295147905179352825856 bits at n = 10^18 (pad of m53D17).",
+      "statement": "Per-server storage S = 1999999972060430336 bits at n = 10^18 (pad of chain30517578125000a30cg2).",
       "score": {
-        "numerator": "295147905179352825856",
+        "numerator": "1999999972060430336",
         "denominator": "1"
       },
       "evidence": [
@@ -86,9 +86,9 @@
       ]
     },
     {
-      "statement": "Per-server communication C = 34950697386037 bits at n = 10^18 (pad of m53D17).",
+      "statement": "Per-server communication C = 2005073919 bits at n = 10^18 (pad of chain30517578125000a30cg2).",
       "score": {
-        "numerator": "34950697386037",
+        "numerator": "2005073919",
         "denominator": "1"
       },
       "evidence": [
@@ -97,9 +97,9 @@
       ]
     },
     {
-      "statement": "Client work L = 139803856184947 gates at n = 10^18 (pad of m53D17).",
+      "statement": "Client work L = 4941636483 gates at n = 10^18 (pad of chain30517578125000a30cg2).",
       "score": {
-        "numerator": "139803856184947",
+        "numerator": "4941636483",
         "denominator": "1"
       },
       "evidence": [
@@ -108,9 +108,9 @@
       ]
     },
     {
-      "statement": "Preprocessing P = 5280900584705278279680 units at n = 10^18 (pad of m53D17).",
+      "statement": "Preprocessing P = 7264705707319754752 units at n = 10^18 (pad of chain30517578125000a30cg2).",
       "score": {
-        "numerator": "5280900584705278279680",
+        "numerator": "7264705707319754752",
         "denominator": "1"
       },
       "evidence": [
@@ -123,7 +123,7 @@
     {
       "id": "run_costs",
       "source": "costs.py",
-      "purpose": "Run starter small_case_test() and emit declared native points in the Docker sandbox.",
+      "purpose": "Run small_case_test() (built circuit counts vs closed forms, read counts, distinct-block bounds, address range, correctness, exhaustive privacy, ODC, equivalent-wire and duplicate-read scans on 8 small systems with 2- and 3-component chains), lookup_check() (exhaustive lookup-circuit count, function vs T(x), decoding, equivalence and ODC scans for every small chain in both layouts), col_check() (column circuits vs their functions) and listed_check() (exact decision-netlist validity and irredundancy over all 1,638 class tuples; function vs T(x), decoding, equivalence scan and block coverage of the listed 72,094-gate lookup circuit on 22,722 inputs), and emit the declared native point.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -166,47 +166,47 @@
         "k": 18,
         "pts": [
           {
-            "id": "m53D17",
-            "n0": "1058694196741242880",
+            "id": "chain30517578125000a30cg2",
+            "n0": "1000000000000000000",
             "s1": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1999999972060430336",
+              "8975758873928",
+              "8975758873928",
+              "294117666780872704",
+              "294119942624272862",
+              "5264705735259324416",
+              "1073741823",
+              "931332096"
             ],
             "s2": [
-              "295147905179352825856",
-              "1066610638",
-              "1066610638",
-              "34950697385984",
-              "53",
-              "4985752679525925453824",
-              "53",
-              "34950697385984"
+              "1999999972060430336",
+              "8975758845506",
+              "8975758845506",
+              "294117665849540608",
+              "294119941692940766",
+              "5264705735259324416",
+              "1073741823",
+              "931332096"
             ],
-            "gq": "30430",
-            "gr": "139803856154517",
+            "gq": "2147550118",
+            "gr": "2794086365",
             "kc": "p",
             "kp": "p"
           }
         ],
         "conversion": {
           "kind": "pad",
-          "x": "m53D17",
+          "x": "chain30517578125000a30cg2",
           "y": "",
           "a": "1",
           "b": "1"
         },
         "claimed_scores": {
-          "W": "34950697386037",
-          "S": "295147905179352825856",
-          "C": "34950697386037",
-          "L": "139803856184947",
-          "P": "5280900584705278279680"
+          "W": "588237609405145566",
+          "S": "1999999972060430336",
+          "C": "2005073919",
+          "L": "4941636483",
+          "P": "7264705707319754752"
         }
       }
     }
