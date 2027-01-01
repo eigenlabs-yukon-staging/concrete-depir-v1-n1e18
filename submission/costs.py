@@ -1,876 +1,333 @@
-"""Cost script of the starter submission: finite differences with 4 KiB records (rules.md revision 6.4).
-
-Standard library only, exact integers, deterministic. It evaluates exactly the expressions of the cost theorem in
-proof.md (§5) and lists the native points of the submission. G_Q is a procedure-defined count (rules §3, §8): the
-gates of the query circuit that build_query constructs. small_case_test() evaluates that same circuit on every input
-at small parameters against a direct computation of what proof.md §4.3 says it computes.
-
-Parameters: m (number of variables), D (odd degree, 3 <= D <= m/2), k = w = 32768 copies.
-    r = (D - 1) / 2,  V(m, r) = sum_{s <= r} C(m, s)
-    n0 = w C(m, D)
-    per server (both identical):
-      S = w 2^m,  R = B = V(m, r),  U = w V(m, r),  GA = m,  GP = w Z(m, D),  Cq = m,  Ca = w V(m, r)
-    client:
-      GQ = Q(m, D)                                       (index unranking plus m XORs, §4.3; counted by build_query)
-      GR = sum_{s=2..r} C(m, s) + w (4 V(m, r) - 3) + 3 (w - 1)
-    errors: perfect correctness, perfect privacy.
-"""
-from itertools import combinations
-from math import comb
-
-W = 32768
-
-def V(m, r):
-    return sum(comb(m, s) for s in range(r + 1)) if r >= 0 else 0
-
-
-def Z(m, D):
-    """Gates of the subset zeta transform from the degree-D layer (§4.1)."""
-    return sum(comb(m - p - 1, t - 1) * (2 ** p - V(p, D - t))
-               for p in range(m) for t in range(1, min(D, m - p) + 1))
-
-
-# ----------------------------------------------------------------------------- query circuit, counted exactly
-# Gate-level builder (identical to the challenge's reference builder): any function of at most two input bits
-# costs 1; wires, fan-out and constants are free; constants are folded and identical gates merged.
-ZERO, ONE = -1, -2          # constant nodes
-
-
-class Circuit:
-    def __init__(self):
-        self.nodes = []          # ("in",) or ("g", table, a, b) or ("not", a)
-        self.memo = {}
-        self.inputs = []
-
-    # ----- construction -------------------------------------------------------------------------------
-    def input(self):
-        self.nodes.append(("in",))
-        idx = len(self.nodes) - 1
-        self.inputs.append(idx)
-        return idx
-
-    def NOT(self, a):
-        if a == ZERO:
-            return ONE
-        if a == ONE:
-            return ZERO
-        node = self.nodes[a]
-        if node[0] == "not":
-            return node[1]
-        key = ("not", a)
-        if key not in self.memo:
-            self.nodes.append(key)
-            self.memo[key] = len(self.nodes) - 1
-        return self.memo[key]
-
-    def gate(self, table, a, b):
-        """table: 4-bit integer, bit (2*x + y) is f(x, y)."""
-        f = lambda x, y: (table >> (2 * x + y)) & 1
-        consts = {ZERO: 0, ONE: 1}
-        if a in consts and b in consts:
-            return ONE if f(consts[a], consts[b]) else ZERO
-        if a in consts or b in consts:                  # reduce to a function of one wire
-            if a in consts:
-                x = consts[a]; g0, g1 = f(x, 0), f(x, 1); w = b
-            else:
-                y = consts[b]; g0, g1 = f(0, y), f(1, y); w = a
-            if g0 == g1:
-                return ONE if g0 else ZERO
-            return w if (g0, g1) == (0, 1) else self.NOT(w)
-        if a == b:
-            g0, g1 = f(0, 0), f(1, 1)
-            if g0 == g1:
-                return ONE if g0 else ZERO
-            return a if (g0, g1) == (0, 1) else self.NOT(a)
-        na, nb = self.nodes[a], self.nodes[b]
-        if (na[0] == "not" and na[1] == b) or (nb[0] == "not" and nb[1] == a):
-            if na[0] == "not" and na[1] == b:
-                w, g0, g1 = b, f(1, 0), f(0, 1)        # a = NOT x, b = x
-            else:
-                w, g0, g1 = a, f(0, 1), f(1, 0)        # a = x, b = NOT x
-            if g0 == g1:
-                return ONE if g0 else ZERO
-            return w if (g0, g1) == (0, 1) else self.NOT(w)
-        if a > b:                                       # canonical order: swap arguments
-            a, b = b, a
-            table = sum(((table >> (2 * y + x)) & 1) << (2 * x + y) for x in (0, 1) for y in (0, 1))
-        if table in (0b1100, 0b0011, 0b1010, 0b0101):   # depends on one argument only
-            if table == 0b1100: return a                          # f = x
-            if table == 0b0011: return self.NOT(a)
-            if table == 0b1010: return b
-            return self.NOT(b)
-        if table == 0:
-            return ZERO
-        if table == 0b1111:
-            return ONE
-        key = ("g", table, a, b)
-        if key not in self.memo:
-            self.nodes.append(key)
-            self.memo[key] = len(self.nodes) - 1
-        return self.memo[key]
-
-    def AND(self, a, b): return self.gate(0b1000, a, b)
-    def OR(self, a, b): return self.gate(0b1110, a, b)
-    def XOR(self, a, b): return self.gate(0b0110, a, b)
-    def XNOR(self, a, b): return self.gate(0b1001, a, b)
-
-    def MUX(self, s, a, b):
-        """s ? b : a, as a XOR (s AND (a XOR b)): 3 gates."""
-        return self.XOR(a, self.AND(s, self.XOR(a, b)))
-
-    # ----- measurement ----------------------------------------------------------------------------------
-    def size(self, outputs):
-        """Gates reachable from the outputs (unused gates are not part of the circuit)."""
-        seen, stack = set(), [o for o in outputs if o >= 0]
-        while stack:
-            v = stack.pop()
-            if v in seen:
-                continue
-            seen.add(v)
-            node = self.nodes[v]
-            if node[0] == "g":
-                stack += [u for u in node[2:] if u >= 0]
-            elif node[0] == "not":
-                if node[1] >= 0:
-                    stack.append(node[1])
-        return sum(1 for v in seen if self.nodes[v][0] != "in")
-
-    def evaluate(self, values, outputs):
-        val = {ZERO: 0, ONE: 1}
-        for idx, v in zip(self.inputs, values):
-            val[idx] = v
-        for i, node in enumerate(self.nodes):
-            if node[0] == "g":
-                val[i] = (node[1] >> (2 * val[node[2]] + val[node[3]])) & 1
-            elif node[0] == "not":
-                val[i] = 1 - val[node[1]]
-        return [val[o] for o in outputs]
-
-
-def bits_of(value, width):
-    return [(value >> p) & 1 for p in range(width)]          # least significant first
-
-
-def from_bits(bits):
-    return sum(b << p for p, b in enumerate(bits))
-
-
-def add_constant(c, x, const, width):
-    """x (list of wires, LSB first) + const mod 2^width; returns (sum wires, carry out wire)."""
-    carry, out = ZERO, []
-    for p in range(width):
-        k = (const >> p) & 1
-        xp = x[p] if p < len(x) else ZERO
-        if k == 0:
-            out.append(c.XOR(xp, carry)); carry = c.AND(xp, carry)
-        else:
-            out.append(c.XNOR(xp, carry)); carry = c.OR(xp, carry)
-    return out, carry
-
-
-
-IV_CAP = 8
-BLOCK_CAP = 4
-
-
-def _max_masked_on_interval(a, b, clear_mask):
-    """Exact maximum of (x & ~clear_mask) over all integers x in [a, b]."""
-    if clear_mask == 0:
-        return b
-    best = b & ~clear_mask
-    for k in range(b.bit_length() - 1, -1, -1):
-        if (b >> k) & 1:
-            cand = (b & ~((1 << (k + 1)) - 1)) | ((1 << k) - 1)
-            if cand >= a:
-                v = cand & ~clear_mask
-                if v > best:
-                    best = v
-    return best
-
-
-def _check_multistep_r4b(p, t, j, const, cap_t):
-    """True iff for every s in [const, cap_t) with carry c_{j-1} == 0, shifting y = s - const by +2^j
-    preserves every downstream comparison [y_k >= C(p - k, t - k)] = 1 and every y_k mod 2^j until
-    bit j is dropped (rem_w <= j or state t = 0 is reached)."""
-    low = const & ((1 << j) - 1)
-    if low == 0:
-        return False
-    s_min = (const & ~((1 << j) - 1)) + (1 << j)
-    if s_min + (1 << j) < cap_t:
-        return False
-    lo = s_min - const
-    hi = min(cap_t - 1, s_min + low - 1) - const
-    if hi >= (1 << j):
-        return False
-    pp, tt = p - 1, t - 1
-    while tt >= 1 and pp >= 0:
-        c_next = comb(pp, tt)
-        if lo < c_next or hi >= (1 << j):
-            return False
-        if tt == 1:
-            return True
-        rc_next = comb(pp, tt - 1)
-        rw_next = max(1, (rc_next - 1).bit_length()) if rc_next > 1 else 0
-        if rw_next <= j:
-            return True
-        lo -= c_next
-        hi -= c_next
-        pp -= 1
-        tt -= 1
-    return False
-
-
-def build_unrank(c, s_wires, m, D, _trace_out=None, _branch_counts=None):
-    """Uniform structural circuit for unrank_subset at every (m, D) (no size-capped pruning).
-
-    Maintains physical state flags T ONLY for t in {1..D} (no dead tau_0 gate) together with a sound
-    per-true-state interval over-approximation `bus_iv[t*]` (t* in {0..D}) and exact pending Rule-4b
-    shift set `pending_shifts[t*]` (with at most one active shift per path: Rule 3 is gated on
-    `not pending_shifts.get(t)`, while Rule 4b at `(p, t, j)` is eligible iff every pending shift
-    `j1 in pending_shifts[t]` satisfies either `j1 >= rem_w and j < j1` or `j1 == j and carries[j][1] == 1`),
-    satisfying the whole-range simulation invariant (I1)-(I3) of proof.md §4.3.
-    """
-    ZERO_L, ONE_L = (ZERO, 0), (ZERO, 1)
-
-    def _hit(name):
-        if _branch_counts is not None:
-            _branch_counts[name] = _branch_counts.get(name, 0) + 1
-
-    def merge_iv_c(iv):
-        if not iv:
-            return []
-        iv = sorted(iv)
-        out = [list(iv[0])]
-        for a, b in iv[1:]:
-            if a <= out[-1][1] + 1:
-                if b > out[-1][1]:
-                    out[-1][1] = b
-            else:
-                out.append([a, b])
-        res = [(a, b) for a, b in out]
-        if len(res) > IV_CAP:
-            _hit("iv_hull_collapse")
-            return [(res[0][0], res[-1][1])]
-        return res
-
-    def mod_iv_c(iv, mod):
-        out = []
-        for a, b in iv:
-            if b - a + 1 >= mod:
-                return [(0, mod - 1)]
-            ra, rb = a % mod, b % mod
-            if ra <= rb:
-                out.append((ra, rb))
-            else:
-                out.append((ra, mod - 1))
-                out.append((0, rb))
-        return merge_iv_c(out)
-
-    def split_blocks_c(iv, width, fn):
-        out = []
-        step = 1 << width
-        for a, b in iv:
-            k, ke = a >> width, b >> width
-            if ke - k > BLOCK_CAP:
-                _hit("block_hull_collapse")
-                out.append((k << width, ((ke + 1) << width) - 1))
-                continue
-            while k <= ke:
-                off = k << width
-                out.extend(fn(off, max(a - off, 0), min(b - off, step - 1)))
-                k += 1
-        return merge_iv_c(out)
-
-    def lgate(table, a, b, allow_neg_out=True):
-        wa, na = a
-        wb, nb = b
-        if na:
-            table = sum(((table >> (2 * (1 - x) + y)) & 1) << (2 * x + y) for x in (0, 1) for y in (0, 1))
-        if nb:
-            table = sum(((table >> (2 * x + (1 - y))) & 1) << (2 * x + y) for x in (0, 1) for y in (0, 1))
-        if wa == ZERO and wb == ZERO:
-            return ONE_L if (table & 1) else ZERO_L
-        if wa == ZERO:
-            g0, g1 = table & 1, (table >> 1) & 1
-            return (ONE_L if g0 else ZERO_L) if g0 == g1 else ((wb, 0) if (g0, g1) == (0, 1) else (wb, 1))
-        if wb == ZERO:
-            g0, g1 = table & 1, (table >> 2) & 1
-            return (ONE_L if g0 else ZERO_L) if g0 == g1 else ((wa, 0) if (g0, g1) == (0, 1) else (wa, 1))
-        if wa == wb:
-            g0, g1 = table & 1, (table >> 3) & 1
-            return (ONE_L if g0 else ZERO_L) if g0 == g1 else ((wa, 0) if (g0, g1) == (0, 1) else (wa, 1))
-        if wa > wb:
-            wa, wb = wb, wa
-            table = sum(((table >> (2 * y + x)) & 1) << (2 * x + y) for x in (0, 1) for y in (0, 1))
-        if table == 0:
-            return ZERO_L
-        if table == 15:
-            return ONE_L
-        if table == 0b1100:
-            return (wa, 0)
-        if table == 0b0011:
-            return (wa, 1)
-        if table == 0b1010:
-            return (wb, 0)
-        if table == 0b0101:
-            return (wb, 1)
-        if allow_neg_out and (table & 1):
-            return (c.gate(table ^ 15, wa, wb), 1)
-        return (c.gate(table, wa, wb), 0)
-
-    T = {D: ONE_L}
-    bus_iv = {D: [(0, comb(m, D) - 1)]}
-    r4b_msb_only = {}
-    pending_shifts = {D: frozenset()}
-    r5b_fired = False
-    s = [(w, 0) for w in s_wires]
-    member_lits = [ZERO_L] * m
-
-    for p in range(m - 1, -1, -1):
-        max_cap = max(comb(p + 1, t) for t in T)
-        w_s = max(1, (max_cap - 1).bit_length()) if max_cap > 1 else 0
-        s = s[:w_s]
-        bus_iv = ({t: mod_iv_c(iv, 1 << w_s) for t, iv in bus_iv.items() if t == 0 or t in T}
-                  if w_s > 0 else {t: [(0, 0)] for t in bus_iv if t == 0 or t in T})
-
-        if _trace_out is not None:
-            _trace_out.append((p, dict(T), list(s), {k: list(v) for k, v in bus_iv.items()},
-                               dict(r4b_msb_only), dict(pending_shifts), r5b_fired, w_s))
-
-        incs, inc_unguarded, new_s_terms = {}, {}, []
-        for t, Tt in T.items():
-            if Tt == ZERO_L:
-                continue
-            const = comb(p, t)
-            if const == 0:
-                _hit("const_zero")
-                incs[t] = Tt
-                inc_unguarded[t] = False
-                continue
-            cap_t = comb(p + 1, t)
-            if const >= cap_t:
-                continue
-            w_t = min(len(s), max(1, (cap_t - 1).bit_length()))
-            rem_cap = comb(p, t - 1)
-            rem_w = max(1, (rem_cap - 1).bit_length()) if rem_cap > 1 else 0
-            neg = (1 << (w_t + 1)) - const
-
-            only_msb_ge = (t in r4b_msb_only and r4b_msb_only[t] == (w_t - 1, const))
-            if only_msb_ge:
-                _hit("rule3_only_msb_ge")
-            has_pend_t = bool(pending_shifts.get(t))
-            carry, carries, skipped_mask = ZERO_L, [], 0
-            for j in range(w_t):
-                kb = (neg >> j) & 1
-                carries.append((carry, kb))
-                if only_msb_ge and j >= rem_w:
-                    if j == w_t - 1:
-                        carry = s[w_t - 1]
-                    continue
-                if not has_pend_t and kb == 1 and ((const >> j) & 1) == 0 and j >= rem_w:
-                    hi_prefix = const & ~((1 << (j + 1)) - 1)
-                    if (hi_prefix | (1 << j)) >= cap_t:
-                        skipped_mask |= 1 << j
-                        _hit("rule3_cap_prefix_skip")
-                        continue
-                _hit("carry_kb1" if kb else "carry_kb0")
-                carry = lgate(0b1110, s[j], carry) if kb else lgate(0b1000, s[j], carry)
-
-            can_omit = True
-            mod_wt = 1 << w_t
-            for t2, iv_raw in bus_iv.items():
-                if t2 == t:
-                    continue
-                iv2 = mod_iv_c(iv_raw, mod_wt)
-                if only_msb_ge:
-                    if max((b_v for _, b_v in iv2), default=-1) < (1 << (w_t - 1)):
-                        continue
-                else:
-                    if max((_max_masked_on_interval(a, b_v, skipped_mask) for a, b_v in iv2), default=-1) < const:
-                        continue
-                if t == 1 and t2 > 0:
-                    const2 = comb(p, t2)
-                    if const2 == 0 or (const2 <= const and min(len(s), max(1, (comb(p + 1, t2) - 1).bit_length())) >= w_t):
-                        _hit("rule5_t1_dom")
-                        continue
-                can_omit = False
-                break
-            _hit("rule5_unguarded" if can_omit else "rule5_guarded")
-            inc = carry if can_omit else lgate(0b1000, Tt, carry)
-            incs[t] = inc
-            inc_unguarded[t] = can_omit
-            if t == 1:
-                _hit("rule1_skip_t1")
-            else:
-                _hit("rule2_trim_rem_w")
-                new_s_terms.append((t, const, cap_t, inc, carries, w_t, rem_w))
-        if not incs:
-            continue
-        inc_list = list(incs.values())
-        inc_any = ZERO_L
-        for idx_i, inc in enumerate(inc_list):
-            inc_any = lgate(0b1110, inc_any, inc, allow_neg_out=(idx_i < len(inc_list) - 1))
-        member_lits[p] = inc_any
-
-        r4_fold, r4b_applied = set(), {}
-        for t, const, cap_t, inc, carries, w_t, rem_w in new_s_terms:
-            pend_cur = pending_shifts.get(t, frozenset())
-            for j in range(min(w_t, rem_w)):
-                if any(not ((j1 >= rem_w and j < j1) or (j1 == j and carries[j][1] == 1)) for j1 in pend_cur):
-                    _hit("rule4b_pend_skip")
-                    continue
-                if carries[j][0] != ZERO_L and _check_multistep_r4b(p, t, j, const, cap_t):
-                    r4_fold.add((t, j))
-                    rc1 = comb(p - 1, t - 2)
-                    rw1 = max(1, (rc1 - 1).bit_length()) if rc1 > 1 else 0
-                    kb_j = carries[j][1]
-                    _hit(f"rule4b_{'1step' if (t - 1 == 1 or rw1 <= j) else 'multistep'}_kb{kb_j}")
-                    if j == rem_w - 1:
-                        s_min = (const & ~((1 << j) - 1)) + (1 << j)
-                        r4b_applied[t] = (j, s_min - const)
-
-        newT, new_bus_iv, new_msb, new_pend = {}, {}, {}, {}
-        if 0 in bus_iv or 1 in incs:
-            iv0 = list(bus_iv.get(0, []))
-            if 1 in incs and 1 in bus_iv:
-                w_1 = max(1, (comb(p + 1, 1) - 1).bit_length()) if comb(p + 1, 1) > 1 else 0
-                iv0.extend(split_blocks_c(
-                    bus_iv[1], w_1,
-                    lambda off, lo, hi, pv=p: [(off + pv, off + pv)] if lo <= pv <= hi else [],
-                ))
-            if iv0:
-                new_bus_iv[0] = merge_iv_c(iv0)
-                new_pend[0] = frozenset()
-
-        for t in (set(T) | {t - 1 for t in incs}) - {0}:
-            stay = T.get(t, ZERO_L)
-            is_final_m0 = (p == 1 and t == 1)
-            inc_above = incs.get(t + 1, ZERO_L)
-            skip_or_above = False
-            if t in incs:
-                if t == 1 and 0 not in bus_iv and p <= 4:
-                    stay = (incs[1][0], 1 - incs[1][1])
-                    r5b_fired = True
-                    _hit("rule5b_stay1")
-                    if not inc_unguarded.get(1, False):
-                        skip_or_above = True
-                        _hit("rule5b_skip_or_above")
-                else:
-                    if is_final_m0 and r5b_fired:
-                        skip_or_above = True
-                        _hit("rule5b_final_p1")
-                    stay = lgate(0b0100, stay, incs[t],
-                                 allow_neg_out=not (is_final_m0 and (inc_above == ZERO_L or skip_or_above)))
-            newT[t] = stay if skip_or_above else lgate(0b1110, stay, inc_above, allow_neg_out=not is_final_m0)
-
-            if newT[t] != ZERO_L:
-                iv_list, pend_t = [], set()
-                has_true_stay = (t in bus_iv and comb(p, t) > 0)
-                if has_true_stay:
-                    const_s, cap_s = comb(p, t), comb(p + 1, t)
-                    w_s_t = max(1, (cap_s - 1).bit_length()) if cap_s > 1 else 0
-                    iv_list.extend(split_blocks_c(
-                        bus_iv[t], w_s_t,
-                        lambda off, lo, hi, cs=const_s: [(off + lo, off + min(hi, cs - 1))] if lo <= cs - 1 else [],
-                    ))
-                has_true_above = ((t + 1) in bus_iv and (t + 1) in incs)
-                if has_true_above:
-                    const_ab, cap_ab, rem_ab = comb(p, t + 1), comb(p + 1, t + 1), comb(p, t)
-                    rem_w_ab = max(1, (rem_ab - 1).bit_length()) if rem_ab > 1 else 0
-                    w_ab = max(1, (cap_ab - 1).bit_length()) if cap_ab > 1 else 0
-                    shifts_in = {j for tt, j in r4_fold if tt == t + 1 and j < rem_w_ab}
-                    shifts_in |= {j for j in pending_shifts.get(t + 1, ()) if j < rem_w_ab}
-                    pend_t |= shifts_in
-                    hi_cap = ((1 << w_ab) - 1) if pending_shifts.get(t + 1) else (cap_ab - 1)
-                    step_r = 1 << rem_w_ab
-
-                    def _shift_blk(off_r, rlo, rhi, cab=const_ab, sr=step_r, sh=shifts_in):
-                        ylo, yhi = (rlo - cab) & (sr - 1), (rhi - cab) & (sr - 1)
-                        if (rhi - rlo) >= sr or ylo > yhi:
-                            return [(off_r, off_r + sr - 1)]
-                        res_r = [(off_r + ylo, off_r + yhi)]
-                        for sj in sh:
-                            res_r.append((off_r + min(sr - 1, ylo + (1 << sj)),
-                                          off_r + min(sr - 1, yhi + (1 << sj))))
-                        return res_r
-
-                    def _sub_top(off, lo, hi, cab=const_ab, hcap=hi_cap, rw=rem_w_ab, sfn=_shift_blk):
-                        slo, shi = max(lo, cab), min(hi, hcap)
-                        if slo > shi:
-                            return []
-                        return [(off + a_r, off + b_r) for a_r, b_r in split_blocks_c([(slo, shi)], rw, sfn)]
-
-                    iv_list.extend(split_blocks_c(bus_iv[t + 1], w_ab, _sub_top))
-                new_bus_iv[t] = merge_iv_c(iv_list)
-                new_pend[t] = frozenset(pend_t)
-                if has_true_above and not has_true_stay and (t + 1) in r4b_applied and not pending_shifts.get(t + 1):
-                    new_msb[t] = r4b_applied[t + 1]
-
-        T = {t: v for t, v in newT.items() if v != ZERO_L}
-        bus_iv, r4b_msb_only, pending_shifts = new_bus_iv, new_msb, new_pend
-        if not T or p == 0:
-            continue
-        next_cap = max(comb(p, t) for t in T)
-        next_w = max(1, (next_cap - 1).bit_length()) if next_cap > 1 else 0
-        s = s[:next_w]
-        for t, const, cap_t, inc, carries, w_t, rem_w in new_s_terms:
-            ns = list(s)
-            for j in range(min(next_w, w_t, rem_w)):
-                cy, kb = carries[j]
-                if (t, j) in r4_fold:
-                    if kb == 0:
-                        ns[j] = lgate(0b0110, ns[j], inc)
-                    continue
-                _hit("rule4_normal_kb1" if kb else "rule4_normal_kb0")
-                flip = lgate(0b0100 if kb else 0b1000, inc, cy)
-                ns[j] = lgate(0b0110, ns[j], flip)
-            s = ns
-    return [w_id if neg == 0 else c.NOT(w_id) for w_id, neg in member_lits]
-
-def build_query(m, D):
-    """The query circuit of proof.md §4.3: inputs the rank s (b = ceil(log2 C(m, D)) wires, least significant first)
-    and the mask z (m wires); outputs v = 1_S (m wires) and q2 = z XOR v (m wires).
-    Returns (circuit, s wires, z wires, v outputs, q2 outputs)."""
-    c = Circuit()
-    width = max(1, (comb(m, D) - 1).bit_length())
-    s = [c.input() for _ in range(width)]
-    z = [c.input() for _ in range(m)]
-    v = build_unrank(c, s, m, D)
-    q2 = [
-        c.XNOR(zj, c.nodes[vj][1]) if (vj >= 0 and c.nodes[vj][0] == "not") else c.XOR(zj, vj)
-        for zj, vj in zip(z, v)
-    ]
-    return c, s, z, v, q2
-
-
-_Q = {}
-
-
-def Q(m, D):
-    """GQ: the number of gates of build_query(m, D) that feed an output (§4.3)."""
-    if (m, D) not in _Q:
-        c, _, _, v, q2 = build_query(m, D)
-        _Q[(m, D)] = c.size(q2 + v)
-    return _Q[(m, D)]
-
-
-# ----------------------------------------------------------------------------- small-case test (rules §8.5)
-def _slice(table, x, y, mask):
-    """A two-input gate applied to bit-sliced values: bit j of each integer is the wire's value on input j."""
-    out = 0
-    if table & 1:
-        out |= ~x & ~y
-    if table & 2:
-        out |= ~x & y
-    if table & 4:
-        out |= x & ~y
-    if table & 8:
-        out |= x & y
-    return out & mask
-
-
-def evaluate_sliced(c, columns, outputs):
-    """Evaluate the built circuit on many inputs at once; columns[i] is the bit-sliced value of input wire i."""
-    count = max(column.bit_length() for column in columns) if columns else 0
-    mask = (1 << count) - 1 if count else 0
-    val = {ZERO: 0, ONE: -1}
-    for wire, column in zip(c.inputs, columns):
-        val[wire] = column
-    for i, node in enumerate(c.nodes):
-        if node[0] == "g":
-            val[i] = _slice(node[1], val[node[2]] & mask, val[node[3]] & mask, mask)
-        elif node[0] == "not":
-            val[i] = ~val[node[1]] & mask
-    return [val[o] & mask for o in outputs], mask
-
-
-def colex_subsets(m, D):
-    """All D-subsets of {0..m-1} in colex order, enumerated directly (not by the circuit's greedy rule)."""
-    return sorted(combinations(range(m), D), key=lambda S: tuple(reversed(S)))
-
-
-# Exhaustive small cases (every rank s in [0, C(m, D)) AND every mask z in {0, 1}^m is evaluated):
-# covers 100% of construction lines/branches of build_unrank used across all 31 listed points, including
-# multi-step Rule 4b ((14, 7)) and interval/block hull collapses ((15, 3)).
-SMALL_CASES = [(6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (10, 5), (11, 3), (11, 5), (14, 7), (15, 3)]
-
-# Supplementary high-degree / launch-scale functional checks (not claimed for §8.5 branch coverage).
-REGIME_CASES = [(16, 5), (18, 9), (20, 7), (23, 5), (27, 11), (40, 17), (46, 13), (65, 29), (74, 25)]
-
-
-def _rep_bits(val, width, times):
-    """Tile a `width`-bit integer `val` `times` times by binary doubling."""
-    res, cur, cur_w, n = 0, val, width, times
-    while n:
-        if n & 1:
-            res = (res << cur_w) | cur
-        n >>= 1
-        if n:
-            cur = (cur << cur_w) | cur
-            cur_w <<= 1
-    return res
-
-
-def check_unrank_invariant(m, D):
-    """Mechanically verify the whole-range simulation invariant (I1)-(I3) of proof.md §4.3
-    on EVERY valid rank s in [0, C(m, D)) and EVERY step p = m - 1 .. 0 of build_unrank(m, D)."""
-    cap = comb(m, D)
-    c = Circuit()
-    width = max(1, (cap - 1).bit_length())
-    s_wires = [c.input() for _ in range(width)]
-    snaps = []
-    _ = build_unrank(c, s_wires, m, D, _trace_out=snaps)
-    mk = (1 << cap) - 1
-    val = {ZERO: 0, ONE: mk}
-    for bi, w in enumerate(s_wires):
-        val[w] = int("".join("1" if (rk >> bi) & 1 else "0" for rk in range(cap - 1, -1, -1)), 2)
-    for idx_n, nd in enumerate(c.nodes):
-        if nd[0] == "g":
-            val[idx_n] = _slice(nd[1], val[nd[2]], val[nd[3]], mk)
-        elif nd[0] == "not":
-            val[idx_n] = (~val[nd[1]]) & mk
-
-    cur_t = [D] * cap
-    cur_r = list(range(cap))
-    for p, T_snap, s_snap, iv_snap, msb_snap, pend_snap, r5b_snap, w_s in snaps:
-        t_cols = {tf: (val[w] ^ (mk if ng else 0)) for tf, (w, ng) in T_snap.items()}
-        s_cols = [(val[w] ^ (mk if ng else 0)) for w, ng in s_snap]
-        for rk in range(cap):
-            ts, rs = cur_t[rk], cur_r[rk]
-            # (I1) State flags: exact one-hot for all t >= 2, and for t = 1 unless Rule 5b fired (m, D in {(6,3),(7,3)})
-            for tf, col in t_cols.items():
-                got = (col >> rk) & 1
-                if tf >= 2 or not r5b_snap:
-                    assert got == (1 if ts == tf else 0), ("I1", m, D, rk, p, tf, ts, got)
-                else:
-                    if ts == 1:
-                        assert got == 1, ("I1-r5b-1", m, D, rk, p)
-                    elif ts == 0:
-                        assert got == 0, ("I1-r5b-0", m, D, rk, p)
-                    elif rs < p:
-                        assert got == 1, ("I1-r5b-hi", m, D, rk, p, ts, rs)
-            # (I3) Physical bus value lies in sound true-state interval set bus_iv[ts]
-            s_bus = sum(((s_cols[bi] >> rk) & 1) << bi for bi in range(w_s))
-            assert ts in iv_snap and any(a <= s_bus <= bv for a, bv in iv_snap[ts]), (
-                "I3", m, D, rk, p, ts, rs, s_bus, iv_snap.get(ts)
-            )
-            # (I2) Low w_{ts} bits equal exact residual rs or Rule-4b shifted rs + 2^j (with shift j in pend_snap[ts])
-            if ts >= 1:
-                w_ts = min(w_s, max(1, (comb(p + 1, ts) - 1).bit_length()))
-                s_lo = s_bus & ((1 << w_ts) - 1)
-                if s_lo != rs:
-                    diff = s_lo - rs
-                    assert diff > 0 and (diff & (diff - 1)) == 0, ("I2-pow2", m, D, rk, p, ts, rs, s_lo)
-                    j_sh = diff.bit_length() - 1
-                    assert j_sh in pend_snap.get(ts, ()), ("I2-pend", m, D, rk, p, ts, j_sh, pend_snap.get(ts))
-                    assert rs >= comb(p, ts) and rs < diff, ("I2-contract", m, D, rk, p, ts, rs, s_lo)
-                if ts in msb_snap and msb_snap[ts] == (w_ts - 1, comb(p, ts)):
-                    assert ((s_lo >> (w_ts - 1)) & 1) == (1 if rs >= comb(p, ts) else 0), ("I2-msb", m, D, rk, p, ts)
-                c_pt = comb(p, ts)
-                if rs >= c_pt:
-                    cur_r[rk] = rs - c_pt
-                    cur_t[rk] = ts - 1
-    return cap * len(snaps)
-
-
-def branch_coverage_report(cases=SMALL_CASES, target_params=None):
-    """Return a deterministic per-branch coverage report over the exhaustive `cases` alone vs `target_params`
-    (defaulting to `PARAMS`): for each branch in `build_unrank`, records which exhaustive cases fire it,
-    total firings in `cases`, and total firings in `target_params`. Asserts 0 uncovered branches."""
-    if target_params is None:
-        target_params = PARAMS
-    per_branch_exh = {}
-    per_branch_cases = {}
-    for m, D in cases:
-        bc = {}
-        c = Circuit()
-        sw = [c.input() for _ in range(max(1, (comb(m, D) - 1).bit_length()))]
-        build_unrank(c, sw, m, D, _branch_counts=bc)
-        for name, cnt in bc.items():
-            per_branch_exh[name] = per_branch_exh.get(name, 0) + cnt
-            per_branch_cases.setdefault(name, []).append(((m, D), cnt))
-    per_branch_par = {}
-    for m, D in target_params:
-        bc = {}
-        c = Circuit()
-        sw = [c.input() for _ in range(max(1, (comb(m, D) - 1).bit_length()))]
-        build_unrank(c, sw, m, D, _branch_counts=bc)
-        for name, cnt in bc.items():
-            per_branch_par[name] = per_branch_par.get(name, 0) + cnt
-    missing = sorted(set(per_branch_par) - set(per_branch_exh))
-    assert not missing, ("uncovered_branches_in_PARAMS", missing)
-    rows = []
-    for name in sorted(set(per_branch_exh) | set(per_branch_par)):
-        rows.append({
-            "branch": name,
-            "exhaustive_firings": per_branch_exh.get(name, 0),
-            "params_firings": per_branch_par.get(name, 0),
-            "exhaustive_cases": per_branch_cases.get(name, []),
-        })
-    return rows
-
-
-def small_case_test(cases=SMALL_CASES, regime_cases=None, verbose=False):
-    """Exhaustively verify every (m, D) in `cases`:
-      1. Mechanically checks the simulation invariant (I1)-(I3) of proof.md §4.3 on every rank s < C(m, D)
-         and every step p = m - 1 .. 0 (covering (6, 3, 3) within the exhaustive sweep).
-      2. Builds the exact counted query circuit `build_query(m, D)` and evaluates it exhaustively on EVERY
-         valid input — every rank s < C(m, D) and every mask z in {0, 1}^m — via chunked bit-slicing,
-         comparing v and q2 against 1_S and z XOR 1_S for the s-th D-subset S in colex order (enumerated
-         directly by sorting and checked against s = sum_t C(c_t, t)).
-      3. When `cases` is the default `SMALL_CASES`, verifies `branch_coverage_report()` (0 rule-level
-         tags in `PARAMS` missed by the exhaustive cases alone).
-
-    The 10 default `SMALL_CASES` exhaustively cover 100% of rule-level tags, source lines, and Python
-    bytecode instructions in `build_unrank`/`build_query` used across all listed points (no branch
-    coverage is claimed from `REGIME_CASES`).
-    When `cases` is the default `SMALL_CASES` (or `regime_cases` is supplied explicitly), also runs
-    supplementary functional checks on `REGIME_CASES` (205 to 239 deduplicated deterministic (s, z)
-    inputs per case, 143,832 output-wire checks total).
-    Returns the total number of (input, output wire) pairs checked; raises AssertionError on any mismatch."""
-    if cases is SMALL_CASES:
-        cov_rows = branch_coverage_report(cases, PARAMS)
-        if verbose:
-            for r in cov_rows:
-                first_cases = ", ".join(f"{p}:{n}" for p, n in r["exhaustive_cases"][:4])
-                print(f"  {r['branch']:24s} exh={r['exhaustive_firings']:5d} params={r['params_firings']:6d} cases=[{first_cases}]")
-    checked = 0
-    for m, D in cases:
-        check_unrank_invariant(m, D)
-        subsets = colex_subsets(m, D)
-        for s_value, S in enumerate(subsets):
-            assert sum(comb(ct, t) for t, ct in enumerate(S, start=1)) == s_value
-        c, s, z, v, q2 = build_query(m, D)
-        assert c.size(q2 + v) == Q(m, D)
-        block = 1 << m
-        ones_blk = (1 << block) - 1
-        z_cols = [int("".join("1" if (zv >> p) & 1 else "0" for zv in range(block - 1, -1, -1)), 2) for p in range(m)]
-        z_flip = [ones_blk ^ zc for zc in z_cols]
-        chunk = max(1, min(len(subsets), (1 << 18) // block))
-        for off in range(0, len(subsets), chunk):
-            end = min(len(subsets), off + chunk)
-            cnt = end - off
-            columns = []
-            for bi in range(len(s)):
-                col = 0
-                for sv in range(end - 1, off - 1, -1):
-                    col = (col << block) | (ones_blk if ((sv >> bi) & 1) else 0)
-                columns.append(col)
-            for p in range(m):
-                columns.append(_rep_bits(z_cols[p], block, cnt))
-            outs, _ = evaluate_sliced(c, columns, v + q2)
-            for p in range(m):
-                want_v, want_q2 = 0, 0
-                for sv in range(end - 1, off - 1, -1):
-                    in_s = (p in subsets[sv])
-                    want_v = (want_v << block) | (ones_blk if in_s else 0)
-                    want_q2 = (want_q2 << block) | (z_flip[p] if in_s else z_cols[p])
-                assert outs[p] == want_v, ("v", m, D, p, off)
-                assert outs[m + p] == want_q2, ("q2", m, D, p, off)
-                checked += 2 * cnt * block
-
-    if regime_cases is None:
-        regime_cases = REGIME_CASES if cases is SMALL_CASES else ()
-    for m, D in regime_cases:
-        cap = comb(m, D)
-        c, s_w, z_w, v_w, q2_w = build_query(m, D)
-        assert c.size(q2_w + v_w) == Q(m, D)
-        s_vals = list(range(min(32, cap))) + list(range(max(0, cap - 32), cap))
-        for p_i in range(m - 1, -1, -1):
-            for t_i in (1, D):
-                if t_i <= p_i + 1 and D - t_i <= m - 1 - p_i:
-                    pref = sum(comb(p_i + 1 + idx, t_i + idx + 1) for idx in range(D - t_i))
-                    cv = comb(p_i, t_i)
-                    for sv in (cv - 1, cv):
-                        if 0 <= sv < comb(p_i + 1, t_i):
-                            s_vals.append(pref + sv)
-        h = 0x9E3779B97F4A7C15 ^ (m << 16) ^ D
-        while len(s_vals) < 256:
-            h = (h * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
-            s_vals.append(h % cap)
-        s_vals = sorted(set(s_vals))[:256]
-        z_vals = []
-        for _ in range(len(s_vals)):
-            h = (h * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
-            z_vals.append((h ^ (h >> 17)) & ((1 << m) - 1))
-        cols = [int("".join("1" if (sv >> bi) & 1 else "0" for sv in reversed(s_vals)), 2) for bi in range(len(s_w))]
-        cols += [int("".join("1" if (zv >> p_i) & 1 else "0" for zv in reversed(z_vals)), 2) for p_i in range(m)]
-        outs, _ = evaluate_sliced(c, cols, v_w + q2_w)
-        for idx_k, (sv, zv) in enumerate(zip(s_vals, z_vals)):
-            S = [p_i for p_i in range(m) if (outs[p_i] >> idx_k) & 1]
-            assert len(S) == D, ("weight", m, D, sv, S)
-            assert sum(comb(ct, t_i) for t_i, ct in enumerate(S, start=1)) == sv, ("rank", m, D, sv, S)
-            got_v = sum(1 << p_i for p_i in S)
-            got_q2 = sum(((outs[m + p_i] >> idx_k) & 1) << p_i for p_i in range(m))
-            assert got_q2 == (zv ^ got_v), ("q2", m, D, sv, zv)
-            checked += 2 * m
-    return checked
-
-# ----------------------------------------------------------------------------- the cost theorem (§5)
-def point(m, D, w=W):
-    if D % 2 == 0 or D < 3 or 2 * D > m:
-        raise ValueError("needs odd D with 3 <= D <= m/2")
-    r = (D - 1) // 2
-    v = V(m, r)
-    server = dict(S=w * 2 ** m, R=v, B=v, U=w * v, GA=m, GP=w * Z(m, D), Cq=m, Ca=w * v)
-    GR = sum(comb(m, s) for s in range(2, r + 1)) + w * (4 * v - 3) + 3 * (w - 1)
-    return dict(family="finite-differences", variant="fd-table-4KiB", params=dict(m=m, D=D, k=w),
-                source_stated=True, n0=w * comb(m, D), servers=[dict(server), dict(server)],
-                GQ=Q(m, D), GR=GR, kc="perfect", kp="perfect")
-
-
-# The native points this submission declares: for each grid size n = 10^9..10^24, the instance whose padded or
-# copied form has the fewest server work W within S <= 16 n, and the one with the fewest W within the storage cap
-# (31 distinct instances).
-PARAMS = [(16, 5), (20, 7), (23, 5), (23, 9), (27, 11), (29, 5), (29, 7), (32, 13), (33, 9), (35, 15), (36, 9),
-          (36, 15), (40, 17), (41, 11), (41, 17), (43, 13), (45, 19), (46, 13), (51, 15), (52, 23), (53, 17),
-          (53, 23), (56, 17), (56, 25), (60, 19), (61, 27), (64, 21), (65, 29), (66, 21), (70, 23), (74, 25)]
-
-
-def native_points(grid_sizes=None, cap=None, w=W):
-    return [point(m, D, w) for m, D in PARAMS]
-# --- Yukon llm-verifier Docker initial_runs entrypoint (stdin JSON -> stdout JSON) ---
-def _yukon_entrypoint():
-    import json as _json, sys as _sys
-    raw = _sys.stdin.read().strip()
-    if not raw:
-        for p in native_points():
-            s = p["servers"][0]
-            Wv = W * s["R"] + s["GA"]
-            print(p["params"], "n0=%.3g" % p["n0"], "W=%.4g" % Wv, "S=%.4g" % s["S"],
-                  "C=%.4g" % (s["Cq"] + s["Ca"]), "L=%.4g" % (p["GQ"] + p["GR"]),
-                  "P=%.4g" % (s["S"] + s["GP"]))
-        return
-    req = _json.loads(raw)
-    mode = req.get("mode")
-    if mode == "small_case_test":
-        checked = small_case_test()
-        out = {"mode": "small_case_test", "passed": True, "checked": checked}
-        bcr = globals().get("branch_coverage_report")
-        if callable(bcr):
-            rows = bcr()
-            out["branches_covered"] = all(r["exhaustive_firings"] > 0 for r in rows if r["params_firings"] > 0)
-            out["branch_coverage"] = rows
-        print(_json.dumps(out))
-    elif mode == "size":
-        k = int(req["k"])
-        pts = native_points()
-        out = []
-        for p in pts:
-            s1, s2 = p["servers"][0], p["servers"][1]
-            out.append({
-                "id": f"m{p['params']['m']}D{p['params']['D']}",
-                "n0": str(p["n0"]),
-                "s1": [str(s1[f]) for f in ("S", "R", "B", "U", "GA", "GP", "Cq", "Ca")],
-                "s2": [str(s2[f]) for f in ("S", "R", "B", "U", "GA", "GP", "Cq", "Ca")],
-                "gq": str(p["GQ"]), "gr": str(p["GR"]),
-                "kc": "p" if p["kc"] == "perfect" else str(p["kc"]),
-                "kp": "p" if p["kp"] == "perfect" else str(p["kp"]),
-            })
-        print(_json.dumps({"mode": "size", "k": k, "count": len(out), "pts": out}))
+import sys,json,itertools,math
+from functools import lru_cache
+
+def shape(N,e):
+    b=1<<e
+    K=(N+b**3-1)//b**3
+    h=3
+    while math.comb(h,3)<K:h+=1
+    T=[(i,j,k) for k in range(h) for j in range(k) for i in range(j)][:K]
+    T[-1],T[0]=T[0],T[-1]
+    assert {j for triple in T[:-1] for j in triple}==set(range(h))
+    return h,b,K,T
+
+def gate(t,a,b,M):
+    return (((~a&~b) if t&1 else 0)|((~a&b) if t&2 else 0)|
+            ((a&~b) if t&4 else 0)|((a&b) if t&8 else 0))&M
+
+def columns(K):
+    return [sum(((i>>j)&1)<<i for i in range(K)) for j in range((K-1).bit_length())]
+
+def truth(inputs,G,M):
+    V=list(inputs)
+    for t,a,b in G:V.append(gate(t,V[a],V[b],M))
+    return V
+
+def rank_target(T,h):
+    return [sum((j in tri)<<r for r,tri in enumerate(T)) for j in range(h)]
+
+def verify_rank(T,h,G,O):
+    K=len(T)
+    V=truth(columns(K),G,(1<<K)-1)
+    assert [V[o] for o in O]==rank_target(T,h)
+    live=set(O)
+    d=(K-1).bit_length()
+    for i in reversed(range(len(G))):
+        assert i+d in live
+        live.update(G[i][1:])
+    return len(G)
+
+def mod(a,p):
+    while a.bit_length()>=p.bit_length():a^=p<<(a.bit_length()-p.bit_length())
+    return a
+
+@lru_cache(None)
+def field(e):
+    for p in range((1<<e)+1,2<<e,2):
+        if all(mod(p,d) for d in range(3,1<<(1+e//2),2)):return p
+    raise AssertionError
+
+def letter_masks(h,e):
+    # F(0), nucleus, F(infinity), F(1), F(X), ...
+    assert h<=e+3
+    p=field(e)
+    yield from ([1<<(j*e+i) for i in range(e)] for j in range(3))
+    for s in range(h-3):
+        rows=[1<<i for i in range(e)]
+        for k in (1,2):
+            for t in range(e):
+                word=mod(1<<(s*k+t),p)
+                for i in range(e):
+                    if word>>i&1:rows[i]|=1<<(k*e+t)
+        yield rows
+
+def letters(h,e):
+    seen={}
+    G=[];out=[]
+    for rows in letter_masks(h,e):
+        W=[]
+        for row in rows:
+            a=row&-row
+            u=a.bit_length()-1
+            key=a
+            while row!=key:
+                v=row^key
+                low=v&-v
+                key|=low
+                if key not in seen:
+                    seen[key]=3*e+len(G)
+                    G.append((6,u,low.bit_length()-1))
+                u=seen[key]
+            W.append(u)
+        out.append(W)
+    return G,out
+
+def dec(e):
+    if e==1:return 0
+    return (1<<e)+dec(e//2)+dec(e-e//2)
+
+def overhead(e):
+    a=e//2
+    return dec(a)+dec(e-a)+(1<<a)
+
+def pairs(tri):
+    a,b,c=tri
+    def color(u):return (u//2)%2 if u<4 else u%2
+    if color(a)==color(b):return a,b,c
+    if color(a)==color(c):return a,c,b
+    return b,c,a
+
+def npairs(N,T,b):
+    P={pairs(t)[:2] for t in T[:-1]}
+    assert (0,1) in P
+    return len(P)*b*b
+
+def rank_scan(T,h,G,O):
+    K=len(T);M=(1<<K)-1
+    d=(K-1).bit_length()
+    verify_rank(T,h,G,O)
+    V=truth(columns(K),G,M)
+    fan=[[] for _ in V]
+    for i,(_,a,b) in enumerate(G,d):
+        assert 0<=a<i and 0<=b<i
+        fan[a].append(i);fan[b].append(i)
+    for i in range(d,len(V)):
+        reach={i};q=[i]
+        for u in q:
+            for v in fan[u]:
+                if v not in reach:reach.add(v);q.append(v)
+        W=V.copy();W[i]^=M
+        for u in sorted(q[1:]):
+            t,a,b=G[u-d];W[u]=gate(t,W[a],W[b],M)
+        obs=0
+        for o in O:obs|=V[o]^W[o]
+        assert 0<(obs&V[i])<obs
+        for j,x in enumerate(V):
+            if j not in reach:
+                assert 0<((x^V[i])&obs)<obs
+    return len(G)
+
+def point(k,e,R):
+    N=10**k
+    h,b,K,T=shape(N,e);m=h*b
+    assert e>=2 and K>=4
+    U=verify_rank(T,h,*R)
+    A=len(letters(h,e)[0])
+    P=npairs(N,T,b)
+    GA=4*(N+P)-2
+    GQ=U+A+h*overhead(e)+2*m-1
+    GR=3*m-1
+    blocks=(N+32767)//32768
+    side=list(map(str,(N,blocks,blocks,N,GA,0,m-1,m)))
+    name='conic-'+str(k)+'-'+str(e)
+    p=dict(id=name,n0=str(N),s1=side,s2=side,gq=str(GQ),gr=str(GR),kc='p',kp='p')
+    scores=dict(W=blocks*32768+GA,S=N,C=2*m-1,L=GQ+GR,P=N)
+    return p,{key:str(val) for key,val in scores.items()}
+
+class Net:
+    def __init__(self,n):
+        self.n=n
+        self.g=[]
+    def put(self,t,a,b):
+        self.g.append((t,a,b));return self.n+len(self.g)-1
+    def copy(self,ins,G,O):
+        wires=list(ins)
+        for t,a,b in G:wires.append(self.put(t,wires[a],wires[b]))
+        return [wires[o] for o in O]
+    def parity(self,W,neg=False):
+        assert len(W)>=2 or not neg
+        z=W[0]
+        for j,u in enumerate(W[1:]):z=self.put(9 if j==0 and neg else 6,z,u)
+        return z
+    def run(self,X,O,M):
+        assert len(X)==self.n
+        V=truth(X,self.g,M)
+        return [V[o] for o in O]
+
+def both(C,a,b):
+    u,s=a;v,t=b
+    return C.put(1<<(s*2+t),u,v),1
+
+def decode(C,W):
+    if len(W)==1:return [(W[0],0),(W[0],1)]
+    i=len(W)//2
+    lo=decode(C,W[:i]);hi=decode(C,W[i:])
+    return [both(C,u,v) for v in hi for u in lo]
+
+def group(C,W,f):
+    i=len(W)//2
+    lo=[both(C,u,(f,1)) for u in decode(C,W[:i])]
+    hi=decode(C,W[i:])
+    return [both(C,u,v)[0] for v in hi for u in lo]
+
+def query(N,e,R):
+    h,b,K,T=shape(N,e);m=h*b
+    w=(N-1).bit_length()
+    C=Net(w+m-1)
+    F=C.copy(range(3*e,w),*R)
+    G,O=letters(h,e)
+    A=C.copy(range(3*e),G,list(itertools.chain(*O)))
+    E=[]
+    for j in range(h):E.extend(group(C,A[j*e:(j+1)*e],F[j]))
+    Q=[C.put(6,w+j-1,E[j]) for j in range(1,m)]
+    assert len(C.g)==len(R[0])+len(G)+h*overhead(e)+2*m-1
+    return C,E,Q
+
+def support(i,e,T):
+    b=1<<e;p=field(e)
+    x,y,z=((i>>(e*k))%(1<<e) for k in range(3))
+    def val(j):
+        if j<3:return (x,y,z)[j]
+        s=j-3
+        return mod(x^(y<<s)^(z<<(2*s)),p)
+    return tuple(j*b+val(j) for j in T[i//b**3])
+
+def answer(N,e,side):
+    h,b,K,T=shape(N,e);m=h*b
+    # First N inputs are literal live data wires obtained from consecutive block reads.
+    C=Net(N+m-1)
+    Q=list(range(N,N+m-1))
+    Y=[C.parity(Q,side==1)]+Q
+    sums=[[] for _ in Y];D={}
+    for i in range(N):
+        u,v,w=support(i,e,T)
+        a,c,d=pairs((u//b,v//b,w//b))
+        loc={j//b:j for j in (u,v,w)}
+        pair=(loc[a],loc[c]);l=loc[d]
+        if pair not in D:D[pair]=(C.put(8,Y[pair[0]],Y[pair[1]]),[])
+        prod,L=D[pair]
+        sums[l].append(C.put(8,i,prod))
+        L.append(C.put(8,i,Y[l]))
+    assert len(D)==npairs(N,T,b)
+    for (u,v),(_,L) in D.items():
+        d=C.parity(L)
+        sums[u].append(C.put(8,d,Y[v]))
+        sums[v].append(C.put(8,d,Y[u]))
+    O=[C.parity(L) for L in sums]
+    assert len(C.g)==4*(N+len(D))-2
+    return C,O
+
+def recon(m):
+    C=Net(3*m)
+    out=C.parity([C.put(8,j,C.put(6,m+j,2*m+j)) for j in range(m)])
+    assert len(C.g)==3*m-1
+    return C,[out]
+
+def allbits(w):
+    M=(1<<(1<<w))-1
+    return M,[M//((1<<(1<<j))+1)<<(1<<j) for j in range(w)]
+
+def tiny():
+    # Rank words 00,01,10,11 omit groups 0,2,1,3 respectively.
+    return 201,2,([(14,0,1),(13,0,1),(11,0,1),(7,0,1)],[2,3,4,5])
+
+def small_case_test():
+    N,e,R=tiny()
+    h,b,K,T=shape(N,e);m=h*b
+    rank_scan(T,h,*R)
+    C,E,Q=query(N,e,R)
+    A,U=answer(N,e,0);B,V=answer(N,e,1)
+    H,J=recon(m)
+    M,Z=allbits(m-1)
+    # One column per mask, batch all valid indices.
+    w=(N-1).bit_length()
+    for i in range(N):
+        x=[M if i>>j&1 else 0 for j in range(w)]
+        y=C.run(x+Z,E+Q,M)
+        S=support(i,e,T)
+        expected=[M if j in S else 0 for j in range(m)]
+        assert y[:m]==expected and y[m:]==[u^v for u,v in zip(Z,expected[1:])]
+        D=[M if (j*j+j*19+3)%13<6 else 0 for j in range(N)]
+        a=A.run(D+Z,U,M)
+        b2=B.run(D+y[m:],V,M)
+        assert H.run(y[:m]+a+b2,J,M)==[D[i]]
+    # All basis records x all masks, each server separately.
+    for C0,W,side in [(A,U,0),(B,V,1)]:
+        P=M if side else 0
+        for z in Z:P^=z
+        q=[P]+Z
+        for i in range(N):
+            D=[0]*N;D[i]=M
+            a=C0.run(D+Z,W,M)
+            want=[0]*m
+            u,v,w=support(i,e,T)
+            want[u],want[v],want[w]=q[v]&q[w],q[u]&q[w],q[u]&q[v]
+            assert a==want
+    # Exhaust the reconstruction circuit on the attainable differences
+    # by testing each possible target against each basis record.
+    for i in range(N):
+        E0=[M if j in support(i,e,T) else 0 for j in range(m)]
+        r=[x^y for x,y in zip(q,E0)]
+        for j in range(N):
+            u,v,w=support(j,e,T)
+            a=[0]*m;c=[0]*m
+            a[u],a[v],a[w]=q[v]&q[w],q[u]&q[w],q[u]&q[v]
+            c[u],c[v],c[w]=r[v]&r[w],r[u]&r[w],r[u]&r[v]
+            assert H.run(E0+a+c,J,M)==[M if i==j else 0]
+    # Recursive decoders and polynomial reduction for nontrivial field points.
+    for width in (4,5,8):
+        D=Net(width+1);O=group(D,list(range(width)),width)
+        M0,X=allbits(width+1)
+        assert D.run(X,O,M0)==[1<<((1<<width)+i) for i in range(1<<width)]
+        assert len(D.g)==overhead(width)+(1<<width)
+    h,e=6,3
+    G,O=letters(h,e)
+    X=columns(1<<(3*e))
+    Y=truth(X,G,(1<<(1<<(3*e)))-1)
+    for i in range(1<<(3*e)):
+        for j in range(h):
+            val=sum(((Y[u]>>i)&1)<<k for k,u in enumerate(O[j]))
+            assert val==support(i,e,[(j,j,j)])[0]%(1<<e)
+    count=0
+    for k,(exp,R) in RANKS.items():
+        real_h,_,_,triples=shape(10**k,exp)
+        count+=rank_scan(triples,real_h,*R)
+        point(k,exp,R)
+    return dict(passed=True,indices=N,masks=1<<(m-1),basis_records=N,rank_gates=count)
+
+def native_points():
+    out=[]
+    for k,(e,R) in RANKS.items():
+        p,s=point(k,e,R)
+        side=dict(zip('S R B U GA GP Cq Ca'.split(),map(int,p['s1'])))
+        out.append(dict(n0=10**k,params=dict(k=k,e=e),servers=[side,side.copy()],
+                        GQ=int(p['gq']),GR=int(p['gr']),kc='perfect',kp='perfect'))
+    return out
+
+def nominations():return []
+
+def main():
+    arg=json.load(sys.stdin)
+    assert arg['k'] in RANKS
+    if arg['mode']=='small_case_test':
+        print(json.dumps(small_case_test()))
     else:
-        raise ValueError(f"unknown mode: {mode}")
+        assert arg['mode']=='size'
+        pts=native_points()
+        print(json.dumps([dict(point=p,scores=point(k,e,R)[1])
+                          for p,(k,(e,R)) in zip(pts,RANKS.items())]))
 
+RANKS={
+18:[17,[[[4,0,1],[1,2,3],[8,9,10],[1,4,5],[1,7,8],[2,6,13],[8,12,14],[8,11,15],[2,0,1],[8,17,10],[8,18,15],[14,16,19],[1,0,1],[4,2,3],[8,21,22],[8,23,15],[8,9,22],[8,25,15],[8,0,1],[8,27,22],[8,28,15],[14,26,29],[14,24,30],[14,20,31],[2,2,3],[8,17,33],[8,34,15],[8,27,33],[8,36,15],[8,2,3],[8,9,38],[8,39,15],[14,37,40],[14,35,41],[8,21,10],[4,4,5],[8,44,14],[8,43,45],[8,23,45],[8,25,45],[14,47,48],[14,46,49],[14,42,50],[14,32,51],[8,28,45],[8,34,45],[14,53,54],[8,17,38],[8,56,45],[8,27,10],[2,4,5],[8,59,14],[8,58,60],[8,23,60],[14,61,62],[14,57,63],[14,55,64],[8,17,22],[8,66,60],[8,9,33],[8,68,60],[8,39,60],[14,69,70],[14,67,71],[8,4,5],[8,73,14],[8,18,74],[8,21,33],[8,76,74],[8,68,74],[14,77,78],[14,75,79],[14,72,80],[14,65,81],[14,52,82],[8,36,74],[8,56,74],[14,84,85],[8,6,13],[8,12,87],[8,18,88],[8,28,88],[8,39,88],[14,90,91],[14,89,92],[14,86,93],[8,44,87],[8,23,95],[8,25,95],[8,28,95],[14,97,98],[14,96,99],[8,34,95],[8,56,95],[8,59,87],[8,58,103],[14,102,104],[14,101,105],[14,100,106],[14,94,107],[8,68,103],[8,73,87],[8,43,110],[8,76,110],[14,111,112],[14,109,113],[8,68,110],[8,36,110],[8,56,110],[14,116,117],[14,115,118],[14,114,119],[4,7,8],[2,6,121],[8,12,122],[8,18,123],[8,28,123],[8,39,123],[14,125,126],[14,124,127],[8,44,122],[8,23,129],[8,21,38],[8,131,129],[8,59,122],[8,25,133],[14,132,134],[14,130,135],[14,128,136],[14,120,137],[14,108,138],[14,83,139],[8,66,133],[8,76,133],[14,141,142],[8,36,133],[8,27,38],[8,145,133],[8,73,122],[8,23,147],[14,146,148],[14,144,149],[14,143,150],[8,34,147],[8,6,121],[8,12,153],[8,11,154],[8,68,154],[14,155,156],[14,152,157],[8,44,153],[8,18,159],[8,131,159],[8,39,159],[14,161,162],[14,160,163],[14,158,164],[14,151,165],[8,145,159],[8,59,153],[8,18,168],[8,66,168],[14,169,170],[14,167,171],[8,36,168],[8,73,153],[8,11,174],[8,76,174],[14,175,176],[14,173,177],[14,172,178],[2,7,8],[2,6,180],[8,12,181],[8,43,182],[8,68,182],[8,44,181],[8,58,185],[14,184,186],[14,183,187],[8,56,185],[8,145,185],[8,59,181],[8,11,191],[14,190,192],[14,189,193],[14,188,194],[14,179,195],[14,166,196],[8,23,191],[8,76,191],[14,198,199],[8,39,191],[8,73,181],[8,58,202],[8,34,202],[14,203,204],[14,201,205],[14,200,206],[8,6,180],[8,12,208],[8,18,209],[8,36,209],[8,44,208],[8,25,212],[14,211,213],[14,210,214],[8,59,208],[8,43,216],[8,131,216],[8,39,216],[14,218,219],[14,217,220],[14,215,221],[14,207,222],[8,145,216],[8,73,208],[8,18,225],[8,66,225],[14,226,227],[14,224,228],[8,36,225],[8,7,8],[8,12,231],[8,11,232],[8,76,232],[14,233,234],[14,230,235],[14,229,236],[8,44,231],[8,43,238],[8,68,238],[8,59,231],[8,58,241],[14,240,242],[14,239,243],[8,56,241],[8,73,231],[8,34,246],[8,131,246],[14,247,248],[14,245,249],[14,244,250],[14,237,251],[14,223,252],[14,197,253],[14,140,254],[8,58,15],[14,16,256],[8,66,15],[8,76,15],[14,258,259],[14,24,260],[14,257,261],[8,131,15],[8,56,15],[14,263,264],[14,35,265],[8,11,45],[8,66,45],[14,47,268],[14,267,269],[14,266,270],[14,262,271],[8,76,45],[8,36,45],[14,273,274],[8,145,45],[8,25,60],[14,61,277],[14,276,278],[14,275,279],[8,28,60],[8,34,60],[8,56,60],[14,282,283],[14,281,284],[8,58,74],[8,34,74],[14,77,287],[14,286,288],[14,285,289],[14,280,290],[14,272,291],[8,131,74],[8,145,74],[14,293,294],[8,58,88],[8,76,88],[8,56,88],[14,297,298],[14,296,299],[14,295,300],[8,66,95],[8,76,95],[14,302,303],[14,96,304],[8,36,95],[8,145,95],[8,23,103],[14,307,308],[14,306,309],[14,305,310],[14,301,311],[8,34,103],[8,11,110],[14,314,112],[14,313,315],[8,34,110],[8,131,110],[8,145,110],[14,318,319],[14,317,320],[14,316,321],[8,58,123],[8,76,123],[8,56,123],[14,324,325],[14,323,326],[8,25,129],[8,39,129],[14,329,134],[14,328,330],[14,327,331],[14,322,332],[14,312,333],[14,292,334],[8,28,133],[8,68,133],[14,336,337],[8,131,133],[8,43,147],[8,25,147],[14,340,341],[14,339,342],[14,338,343],[8,36,147],[8,18,154],[8,34,154],[14,346,347],[14,345,348],[8,58,159],[8,56,159],[14,161,351],[14,350,352],[14,349,353],[14,344,354],[8,43,168],[8,58,168],[8,28,168],[14,357,358],[14,356,359],[8,131,168],[8,18,174],[8,68,174],[14,362,363],[14,361,364],[14,360,365],[8,11,182],[8,34,182],[8,23,185],[14,368,369],[14,367,370],[8,43,191],[8,18,191],[14,372,373],[14,189,374],[14,371,375],[14,366,376],[14,355,377],[8,25,191],[8,68,191],[14,379,380],[8,56,191],[8,23,202],[8,36,202],[14,383,384],[14,382,385],[14,381,386],[8,58,209],[8,131,209],[8,66,212],[14,389,390],[14,388,391],[8,11,216],[8,56,216],[14,218,394],[14,393,395],[14,392,396],[14,387,397],[8,43,225],[8,58,225],[8,28,225],[14,400,401],[14,399,402],[8,131,225],[8,18,232],[8,68,232],[14,405,406],[14,404,407],[14,403,408],[8,11,238],[8,34,238],[8,23,241],[14,411,412],[14,410,413],[8,145,241],[8,36,246],[14,416,248],[14,415,417],[14,414,418],[14,409,419],[14,398,420],[14,378,421],[14,335,422],[8,43,15],[14,424,19],[14,26,258],[14,256,426],[14,425,427],[8,68,15],[14,37,263],[14,429,430],[8,145,15],[8,18,45],[14,433,48],[14,432,434],[14,431,435],[14,428,436],[8,68,45],[14,268,438],[8,131,45],[8,43,60],[14,441,62],[14,440,442],[14,439,443],[8,76,60],[8,36,60],[14,445,446],[14,277,447],[8,145,60],[8,23,74],[14,450,78],[14,449,451],[14,448,452],[14,444,453],[14,437,454],[8,39,74],[14,287,456],[8,43,88],[8,23,88],[8,68,88],[14,459,460],[14,458,461],[14,457,462],[8,145,88],[14,97,302],[14,464,465],[8,68,95],[8,131,95],[8,43,103],[14,468,469],[14,467,470],[14,466,471],[14,463,472],[8,25,103],[8,36,103],[8,18,110],[14,475,476],[14,474,477],[8,39,110],[14,317,479],[14,115,480],[14,478,481],[8,43,123],[8,23,123],[8,68,123],[14,484,485],[14,483,486],[8,145,123],[8,66,129],[8,56,129],[14,489,490],[14,488,491],[14,487,492],[14,482,493],[14,473,494],[14,455,495],[14,141,336],[8,34,133],[8,39,133],[8,11,147],[14,499,500],[14,498,501],[14,497,502],[8,66,147],[8,131,147],[8,58,154],[14,505,506],[14,504,507],[8,36,154],[8,23,159],[14,510,162],[14,509,511],[14,508,512],[14,503,513],[8,11,168],[8,23,168],[14,515,516],[14,351,517],[8,76,168],[8,39,168],[8,58,174],[14,520,521],[14,519,522],[14,518,523],[8,34,174],[8,18,182],[8,36,182],[14,526,527],[14,525,528],[8,25,185],[14,190,372],[14,530,531],[14,529,532],[14,524,533],[14,514,534],[8,58,191],[8,66,191],[14,536,537],[8,34,191],[8,145,191],[8,25,202],[14,540,541],[14,539,542],[14,538,543],[8,131,202],[8,23,209],[8,39,209],[14,546,547],[14,545,548],[8,28,212],[8,18,216],[14,551,219],[14,550,552],[14,549,553],[14,544,554],[8,11,225],[8,23,225],[14,556,557],[14,394,558],[8,76,225],[8,39,225],[8,58,232],[14,561,562],[14,560,563],[14,559,564],[8,34,232],[8,18,238],[8,36,238],[14,567,568],[14,566,569],[8,25,241],[8,43,246],[14,572,248],[14,571,573],[14,570,574],[14,565,575],[14,555,576],[14,535,577],[14,496,578],[14,29,259],[14,256,580],[14,20,581],[14,40,264],[14,429,583],[8,58,45],[14,585,53],[14,432,586],[14,584,587],[14,582,588],[14,273,438],[8,39,45],[8,11,60],[14,592,67],[14,591,593],[14,590,594],[8,131,60],[14,445,596],[14,281,597],[8,43,74],[8,25,74],[14,600,84],[14,599,601],[14,598,602],[14,595,603],[14,589,604],[14,293,456],[8,11,88],[8,25,88],[8,34,88],[14,608,609],[14,607,610],[14,606,611],[8,43,95],[14,98,303],[14,613,614],[8,39,95],[8,11,103],[14,616,617],[14,467,618],[14,615,619],[14,612,620],[8,66,103],[8,131,103],[8,58,110],[14,623,624],[14,622,625],[14,318,479],[14,116,627],[14,626,628],[8,11,123],[8,25,123],[8,34,123],[14,631,632],[14,630,633],[8,43,129],[8,28,129],[8,145,129],[14,636,637],[14,635,638],[14,634,639],[14,629,640],[14,621,641],[14,605,642],[14,142,337],[8,56,133],[8,18,147],[14,645,646],[14,498,647],[14,644,648],[8,28,147],[8,39,147],[8,23,154],[14,651,652],[14,650,653],[8,131,154],[8,25,159],[14,656,167],[14,655,657],[14,654,658],[14,649,659],[14,356,515],[8,25,168],[8,68,168],[8,56,168],[14,663,664],[14,662,665],[14,661,666],[8,23,174],[8,36,174],[8,58,182],[14,669,670],[14,668,671],[8,131,182],[8,66,185],[14,674,192],[14,673,675],[14,672,676],[14,667,677],[14,660,678],[14,373,536],[8,28,191],[8,36,191],[8,43,202],[14,682,683],[14,681,684],[14,680,685],[8,66,202],[8,39,202],[8,25,209],[14,688,689],[14,687,690],[8,56,209],[8,76,212],[8,58,216],[14,693,694],[14,692,695],[14,691,696],[14,686,697],[14,399,556],[14,224,699],[8,25,225],[8,68,225],[8,56,225],[14,702,703],[14,701,704],[14,700,705],[8,23,232],[8,36,232],[8,58,238],[14,708,709],[14,707,710],[8,131,238],[8,66,241],[8,11,246],[14,713,714],[14,712,715],[14,711,716],[14,706,717],[14,698,718],[14,679,719],[14,643,720],[14,31,260],[14,46,267],[14,429,723],[14,585,54],[14,433,725],[14,724,726],[14,722,727],[14,274,440],[8,18,60],[14,730,69],[14,591,731],[14,729,732],[14,446,596],[14,282,734],[8,11,74],[8,66,74],[14,737,85],[14,736,738],[14,735,739],[14,733,740],[14,728,741],[14,294,458],[8,66,88],[8,36,88],[14,744,745],[14,607,746],[14,743,747],[8,11,95],[14,101,306],[14,749,750],[8,18,103],[14,616,752],[14,468,753],[14,751,754],[14,748,755],[8,28,103],[8,39,103],[8,23,110],[14,758,759],[14,757,760],[14,319,483],[14,117,762],[14,761,763],[8,66,123],[8,36,123],[14,765,766],[14,630,767],[8,11,129],[8,76,129],[8,43,133],[14,770,771],[14,769,772],[14,768,773],[14,764,774],[14,756,775],[14,742,776],[14,144,339],[8,58,147],[14,645,779],[14,499,780],[14,778,781],[8,76,147],[8,56,147],[8,25,154],[14,784,785],[14,783,786],[8,39,154],[8,66,159],[14,789,169],[14,788,790],[14,787,791],[14,782,792],[14,357,516],[8,34,168],[8,145,168],[14,795,796],[14,662,797],[14,794,798],[8,25,174],[8,131,174],[8,23,182],[14,801,802],[14,800,803],[8,39,182],[8,28,185],[14,806,198],[14,805,807],[14,804,808],[14,799,809],[14,793,810],[14,379,537],[8,131,191],[8,11,202],[14,813,814],[14,681,815],[14,812,816],[8,28,202],[8,56,202],[8,66,209],[14,819,820],[14,818,821],[8,145,209],[8,68,212],[8,23,216],[14,824,825],[14,823,826],[14,822,827],[14,817,828],[14,400,557],[14,226,830],[8,34,225],[8,145,225],[14,832,833],[14,701,834],[14,831,835],[8,25,232],[8,131,232],[8,23,238],[14,838,839],[14,837,840],[8,39,238],[8,28,241],[8,18,246],[14,843,844],[14,842,845],[14,841,846],[14,836,847],[14,829,848],[14,811,849],[14,777,850],[14,42,265],[14,432,723],[14,585,57],[14,433,854],[14,853,855],[14,852,856],[14,276,441],[14,730,70],[14,592,859],[14,858,860],[14,449,599],[14,283,862],[8,28,74],[14,864,89],[14,736,865],[14,863,866],[14,861,867],[14,857,868],[14,296,459],[8,131,88],[14,744,871],[14,608,872],[14,870,873],[8,18,95],[14,102,307],[14,875,876],[14,617,752],[14,469,878],[14,877,879],[14,874,880],[8,76,103],[8,56,103],[8,25,110],[14,883,884],[14,882,885],[14,323,484],[14,124,887],[14,886,888],[8,131,123],[14,765,890],[14,631,891],[8,18,129],[8,68,129],[8,11,133],[14,894,895],[14,893,896],[14,892,897],[14,889,898],[14,881,899],[14,869,900],[14,146,340],[14,646,779],[14,500,903],[14,902,904],[8,68,147],[8,145,147],[8,66,154],[14,907,908],[14,906,909],[8,56,154],[8,28,159],[14,912,170],[14,911,913],[14,910,914],[14,905,915],[14,358,519],[8,43,174],[14,795,918],[14,663,919],[14,917,920],[8,66,174],[8,39,174],[8,25,182],[14,923,924],[14,922,925],[8,56,182],[8,76,185],[14,928,199],[14,927,929],[14,926,930],[14,921,931],[14,916,932],[14,539,682],[14,380,934],[8,18,202],[14,813,936],[14,935,937],[8,76,202],[8,145,202],[8,28,209],[14,940,941],[14,939,942],[8,43,212],[8,34,212],[8,25,216],[14,945,946],[14,944,947],[14,943,948],[14,938,949],[14,560,702],[14,401,951],[14,227,952],[8,43,232],[14,832,954],[14,953,955],[8,66,232],[8,39,232],[8,25,238],[14,958,959],[14,957,960],[8,56,238],[8,76,241],[8,58,246],[14,963,964],[14,962,965],[14,961,966],[14,956,967],[14,950,968],[14,933,969],[14,901,970],[14,53,273],[14,268,972],[14,49,973],[14,54,274],[14,438,975],[14,591,57],[14,440,977],[14,976,978],[14,974,979],[14,730,75],[14,592,981],[14,858,982],[14,450,600],[14,286,984],[14,864,90],[14,737,986],[14,985,987],[14,983,988],[14,980,989],[14,460,609],[14,297,991],[14,745,871],[14,992,993],[8,58,95],[14,104,308],[14,995,996],[14,622,757],[14,474,998],[14,997,999],[14,994,1000],[8,145,103],[8,66,110],[14,1002,1003],[14,882,1004],[14,485,632],[14,324,1006],[14,125,1007],[14,1005,1008],[14,766,890],[8,58,129],[8,34,129],[8,18,133],[14,1012,1013],[14,1011,1014],[14,1010,1015],[14,1009,1016],[14,1001,1017],[14,990,1018],[14,148,341],[14,650,783],[14,504,1021],[14,1020,1022],[8,43,154],[8,28,154],[14,1024,1025],[14,906,1026],[8,145,154],[8,76,159],[14,1029,173],[14,1028,1030],[14,1027,1031],[14,1023,1032],[14,520,664],[14,361,1034],[14,796,918],[14,1035,1036],[8,28,174],[8,56,174],[8,66,182],[14,1039,1040],[14,1038,1041],[8,145,182],[8,68,185],[14,1044,201],[14,1043,1045],[14,1042,1046],[14,1037,1047],[14,1033,1048],[14,540,683],[14,382,1050],[14,814,936],[14,1051,1052],[8,68,202],[8,43,209],[8,76,209],[14,1055,1056],[14,1054,1057],[8,11,212],[8,36,212],[8,66,216],[14,1060,1061],[14,1059,1062],[14,1058,1063],[14,1053,1064],[14,561,703],[14,404,1066],[14,230,1067],[14,833,954],[14,1068,1069],[8,28,232],[8,56,232],[8,66,238],[14,1072,1073],[14,1071,1074],[8,145,238],[8,68,241],[8,23,246],[14,1077,1078],[14,1076,1079],[14,1075,1080],[14,1070,1081],[14,1065,1082],[14,1049,1083],[14,1019,1084],[14,67,281],[14,277,1086],[14,63,1087],[14,69,282],[14,445,1089],[14,596,70],[14,446,1091],[14,1090,1092],[14,1088,1093],[14,736,75],[14,863,1095],[14,864,91],[14,737,1097],[14,985,1098],[14,1096,1099],[14,1094,1100],[14,298,464],[14,749,875],[14,613,1103],[14,1102,1104],[14,995,109],[14,313,475],[14,758,883],[14,623,1108],[14,1107,1109],[14,1106,1110],[14,1105,1111],[8,28,110],[14,1002,1113],[14,325,488],[14,126,1115],[14,1114,1116],[14,769,893],[14,635,1118],[8,36,129],[8,58,133],[14,1120,1121],[14,1011,1122],[14,1119,1123],[14,1117,1124],[14,1112,1125],[14,1101,1126],[14,345,505],[14,784,907],[14,651,1129],[14,1128,1130],[14,152,1131],[8,76,154],[14,1024,1133],[8,43,159],[8,68,159],[14,1136,175],[14,1135,1137],[14,1134,1138],[14,1132,1139],[14,362,521],[14,800,922],[14,668,1142],[14,1141,1143],[8,145,174],[8,28,182],[14,1145,1146],[14,1038,1147],[8,43,185],[8,34,185],[14,1150,203],[14,1149,1151],[14,1148,1152],[14,1144,1153],[14,1140,1154],[14,383,541],[14,818,939],[14,687,1157],[14,1156,1158],[8,11,209],[8,68,209],[14,1160,1161],[14,1054,1162],[8,18,212],[8,131,212],[8,28,216],[14,1165,1166],[14,1164,1167],[14,1163,1168],[14,1159,1169],[14,405,562],[14,233,1171],[14,837,957],[14,707,1173],[14,1172,1174],[8,145,232],[8,28,238],[14,1176,1177],[14,1071,1178],[8,43,241],[8,34,241],[8,25,246],[14,1181,1182],[14,1180,1183],[14,1179,1184],[14,1175,1185],[14,1170,1186],[14,1155,1187],[14,1127,1188],[14,84,293],[14,287,1190],[14,79,1191],[14,85,294],[14,456,1193],[14,1194,88],[14,1192,1195],[14,111,314],[14,995,1197],[14,624,759],[14,476,1199],[14,1198,1200],[14,1105,1201],[14,1003,1113],[14,884,1203],[14,328,489],[14,130,1205],[14,1204,1206],[14,770,894],[14,636,1208],[8,23,133],[14,1120,1210],[14,1012,1211],[14,1209,1212],[14,1207,1213],[14,1202,1214],[14,1196,1215],[14,155,346],[14,652,785],[14,506,1218],[14,1217,1219],[14,1025,1133],[14,908,1221],[8,11,159],[8,34,159],[14,1224,176],[14,1223,1225],[14,1222,1226],[14,1220,1227],[14,363,525],[14,801,923],[14,669,1230],[14,1229,1231],[8,76,182],[14,1145,1233],[14,1039,1234],[8,11,185],[8,36,185],[14,1237,204],[14,1236,1238],[14,1235,1239],[14,1232,1240],[14,1228,1241],[14,384,545],[14,819,940],[14,688,1244],[14,1243,1245],[8,34,209],[14,1160,1247],[14,1055,1248],[8,58,212],[8,39,212],[8,76,216],[14,1251,1252],[14,1250,1253],[14,1249,1254],[14,1246,1255],[14,406,566],[14,234,1257],[14,838,958],[14,708,1259],[14,1258,1260],[8,76,238],[14,1176,1262],[14,1072,1263],[8,11,241],[8,36,241],[8,66,246],[14,1266,1267],[14,1265,1268],[14,1264,1269],[14,1261,1270],[14,1256,1271],[14,1242,1272],[14,1216,1273],[14,100,304],[14,467,750],[14,616,102],[14,468,1277],[14,1276,1278],[14,1275,1279],[14,307,103],[14,1280,1281],[14,1197,1200],[14,329,490],[14,132,1284],[14,1204,1285],[14,771,895],[14,637,1287],[14,1121,1210],[14,1013,1289],[14,1288,1290],[14,1286,1291],[14,1283,1292],[14,1282,1293],[14,347,509],[14,156,1295],[14,788,911],[14,655,1297],[14,1296,1298],[14,1135,1223],[14,1028,1300],[8,36,159],[14,1302,183],[14,1301,1303],[14,1299,1304],[14,367,526],[14,802,924],[14,670,1307],[14,1306,1308],[14,1146,1233],[14,1040,1310],[8,18,185],[8,131,185],[14,1313,210],[14,1312,1314],[14,1311,1315],[14,1309,1316],[14,1305,1317],[14,388,546],[14,689,820],[14,1161,1247],[14,1056,1321],[14,941,1322],[14,1320,1323],[14,1319,1324],[8,23,212],[8,56,212],[8,68,216],[14,1327,1328],[14,1326,1329],[14,1325,1330],[14,410,567],[14,239,1332],[14,709,839],[14,1177,1262],[14,1073,1335],[14,959,1336],[14,1334,1337],[14,1333,1338],[8,18,241],[8,131,241],[8,28,246],[14,1341,1342],[14,1340,1343],[14,1339,1344],[14,1331,1345],[14,1318,1346],[14,1294,1347],[14,112,115],[14,317,628],[14,1349,1350],[14,763,123],[14,1351,1352],[14,129,1291],[14,1353,1354],[14,160,350],[14,656,789],[14,510,1357],[14,1356,1358],[14,1029,1136],[14,912,1360],[14,1224,1302],[14,1361,1362],[14,1359,1363],[14,184,368],[14,805,927],[14,673,1366],[14,527,1367],[14,1365,1368],[14,1149,1236],[14,1043,1370],[8,39,185],[14,1372,211],[14,1312,1373],[14,1371,1374],[14,1369,1375],[14,1364,1376],[14,547,692],[14,389,1378],[14,823,944],[14,1379,1380],[14,1164,1250],[14,1059,1382],[8,145,212],[8,34,216],[14,1384,1385],[14,1326,1386],[14,1383,1387],[14,1381,1388],[14,568,712],[14,411,1390],[14,240,1391],[14,842,962],[14,1392,1393],[14,1180,1265],[14,1076,1395],[8,39,241],[8,76,246],[14,1397,1398],[14,1340,1399],[14,1396,1400],[14,1394,1401],[14,1389,1402],[14,1377,1403],[14,1355,1404],[14,134,141],[14,336,644],[14,1406,1407],[14,498,778],[14,645,146],[14,499,1410],[14,1409,1411],[14,1408,1412],[14,1413,147],[14,154,1300],[14,1414,1415],[14,1302,186],[14,1224,1417],[14,1361,1418],[14,1359,1419],[14,369,530],[14,806,928],[14,674,1422],[14,1421,1423],[14,1150,1237],[14,1044,1425],[14,1372,213],[14,1313,1427],[14,1426,1428],[14,1424,1429],[14,1420,1430],[14,550,693],[14,390,1432],[14,824,945],[14,1433,1434],[14,1165,1251],[14,1060,1436],[8,36,216],[14,1384,1438],[14,1327,1439],[14,1437,1440],[14,1435,1441],[14,571,713],[14,412,1443],[14,242,1444],[14,843,963],[14,1445,1446],[14,1181,1266],[14,1077,1448],[8,68,246],[14,1397,1450],[14,1341,1451],[14,1449,1452],[14,1447,1453],[14,1442,1454],[14,1431,1455],[14,1416,1456],[14,351,167],[14,163,1458],[14,1459,168],[14,1460,174],[14,1461,182],[14,1312,186],[14,1236,1463],[14,1149,1464],[14,1372,217],[14,1313,1466],[14,1426,1467],[14,1424,1468],[14,1465,1469],[14,393,551],[14,694,825],[14,1166,1252],[14,1061,1473],[14,946,1474],[14,1472,1475],[14,1471,1476],[14,1385,1438],[14,1328,1478],[14,1477,1479],[14,415,572],[14,245,1481],[14,714,844],[14,1182,1267],[14,1078,1484],[14,964,1485],[14,1483,1486],[14,1482,1487],[14,1398,1450],[14,1342,1489],[14,1488,1490],[14,1480,1491],[14,1470,1492],[14,1462,1493],[14,424,189],[14,190,191],[14,1495,1496],[14,1497,202],[14,1498,209],[14,217,1471],[14,247,416],[14,1479,1501],[14,1476,1502],[14,1500,1503],[14,212,1504],[14,1499,1505],[14,424,218],[14,394,224],[14,219,1508],[14,1507,1509],[14,1510,225],[14,1511,232],[14,238,241],[14,1490,1501],[14,1487,1514],[14,1482,1515],[14,1513,1516],[14,1512,1517]],[255,423,579,721,851,971,1085,1189,1274,1348,1405,1457,1494,1506,1518]]]}
 
-if __name__ == "__main__":
-    _yukon_entrypoint()
+if __name__=="__main__":main()
